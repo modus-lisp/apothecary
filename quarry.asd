@@ -12,4 +12,5 @@
                              (:file "argon2")
                              (:file "superscalar")
                              (:file "dataset")
-                             (:file "vm")))))
+                             (:file "vm")
+                             (:file "jit-x86-64")))))
