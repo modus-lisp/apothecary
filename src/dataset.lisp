@@ -1,0 +1,112 @@
+;;;; Cache (Argon2d memory + 8 SuperscalarHash programs) and Dataset items.
+;;;;
+;;;; The 8 programs are fixed for a key, so they are turned into Lisp and
+;;;; given to the native compiler once per key: dataset items then run as
+;;;; straight-line machine code on unboxed registers.
+
+(in-package #:quarry)
+
+(defconstant +cache-accesses+ 8)
+(defconstant +cache-line-mask+ (1- (floor (* +argon-memory+ 1024) 64)))
+(defconstant +dataset-base-size+ 2147483648)
+(defconstant +dataset-extra-size+ 33554368)
+(defconstant +dataset-items+ (floor (+ +dataset-base-size+ +dataset-extra-size+) 64))
+
+(defstruct (cache (:constructor %make-cache))
+  key
+  (memory nil :type (or null words))
+  programs
+  item-fn)
+
+(defun dataset-item-lambda (programs)
+  (let ((r (loop for i below 8 collect (intern (format nil "R~d" i))))
+        (adds '(0 9298411001130361340 12065312585734608966 9306329213124626780
+                5281919268842080866 10536153434571861004 3398623926847679864
+                9549104520008361294)))
+    `(lambda (mem item out off)
+       (declare (type words mem out) (type fixnum item off)
+                (optimize speed (safety 0) (debug 0)))
+       (let* ((,(first r) (u64* (1+ item) 6364136223846793005))
+              ,@(loop for v in (rest r) for a in (rest adds)
+                      collect `(,v (logxor ,(first r) ,a)))
+              (rv item))
+         (declare (type u64 ,@r rv))
+         ,@(loop for p in programs
+                 collect `(let ((mix (* 8 (logand rv ,+cache-line-mask+))))
+                            (declare (type fixnum mix))
+                            ,@(superscalar-form p r)
+                            ,@(loop for v in r for q from 0
+                                    collect `(setf ,v (logxor ,v (aref mem (+ mix ,q)))))
+                            (setf rv ,(nth (sprog-address-reg p) r))))
+         ,@(loop for v in r for q from 0
+                 collect `(setf (aref out (+ off ,q)) ,v))
+         out))))
+
+(defun make-cache (key)
+  "Build the RandomX cache for KEY (a string or octet vector, at most 60 bytes)."
+  (let* ((key (to-octets key))
+         (memory (argon2d-fill key))
+         (gen (make-blake-gen key))
+         (programs (loop repeat +cache-accesses+ collect (generate-superscalar gen))))
+    (%make-cache :key key :memory memory :programs programs
+                 :item-fn (let ((*error-output* (make-broadcast-stream)))
+                            (compile nil (dataset-item-lambda programs))))))
+
+(defun dataset-item (cache item &optional (out (words 8)) (off 0))
+  "Compute Dataset item number ITEM into OUT[OFF..OFF+8)."
+  (funcall (the function (cache-item-fn cache)) (cache-memory cache) item out off))
+
+;;; --- the full 2 GiB Dataset ----------------------------------------------
+
+(defstruct (dataset (:constructor %make-dataset))
+  (sap (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
+  (bytes 0 :type fixnum)
+  (huge nil))
+
+(defconstant +madv-hugepage+ 14)
+
+(defun %mmap (bytes)
+  (let ((addr (sb-alien:alien-funcall
+               (sb-alien:extern-alien "mmap" (function sb-sys:system-area-pointer
+                                                       sb-sys:system-area-pointer sb-alien:unsigned-long
+                                                       sb-alien:int sb-alien:int sb-alien:int sb-alien:long))
+               (sb-sys:int-sap 0) bytes 3 #x22 -1 0)))   ; PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS
+    (when (= (sb-sys:sap-int addr) (ldb (byte 64 0) -1))
+      (error "mmap of ~d bytes failed" bytes))
+    addr))
+
+(defun %madvise-huge (sap bytes)
+  "Ask for transparent huge pages; needs no privileges when THP is in madvise mode."
+  (zerop (sb-alien:alien-funcall
+          (sb-alien:extern-alien "madvise" (function sb-alien:int sb-sys:system-area-pointer
+                                                     sb-alien:unsigned-long sb-alien:int))
+          sap bytes +madv-hugepage+)))
+
+(defun make-dataset (cache &key (threads 1))
+  "Allocate and fill the full Dataset for CACHE using THREADS threads."
+  (let* ((bytes (* 64 +dataset-items+))
+         (sap (%mmap bytes))
+         (huge (%madvise-huge sap bytes))
+         (per (ceiling +dataset-items+ threads)))
+    (flet ((fill-range (start end)
+             (let ((buf (words 8)))
+               (loop for item from start below end
+                     do (dataset-item cache item buf 0)
+                        (let ((base (* 64 item)))
+                          (dotimes (q 8)
+                            (setf (sb-sys:sap-ref-64 sap (+ base (* 8 q))) (aref buf q))))))))
+      (let ((workers (loop for k below threads
+                           for start = (* k per)
+                           for end = (min +dataset-items+ (+ start per))
+                           when (< start end)
+                             collect (let ((s start) (e end))
+                                       (sb-thread:make-thread (lambda () (fill-range s e))
+                                                              :name "quarry dataset")))))
+        (mapc #'sb-thread:join-thread workers)))
+    (%make-dataset :sap sap :bytes bytes :huge huge)))
+
+(defun dataset-free (dataset)
+  (sb-alien:alien-funcall
+   (sb-alien:extern-alien "munmap" (function sb-alien:int sb-sys:system-area-pointer sb-alien:unsigned-long))
+   (dataset-sap dataset) (dataset-bytes dataset))
+  (setf (dataset-bytes dataset) 0))

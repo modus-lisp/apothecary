@@ -1,0 +1,12 @@
+;;;; quarry — RandomX proof of work in Common Lisp.
+
+(defpackage #:quarry
+  (:use #:cl)
+  (:export
+   ;; primitives
+   #:blake2b #:hex #:unhex
+   ;; RandomX
+   #:make-cache #:cache-key #:dataset-item
+   #:make-dataset #:dataset-free
+   #:make-vm #:vm-hash #:hash
+   #:reciprocal))
