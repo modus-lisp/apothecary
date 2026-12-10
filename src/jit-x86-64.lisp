@@ -501,3 +501,18 @@ Allocation-free."
   "RandomX hash (fresh 32 octets) of INPUT (string or octets) on a JIT-VM."
   (let ((data (to-octets input)))
     (copy-seq (jit-hash-octets vm data (length data)))))
+
+(defun %munmap (sap bytes)
+  (sb-alien:alien-funcall
+   (sb-alien:extern-alien "munmap" (function sb-alien:int sb-sys:system-area-pointer sb-alien:unsigned-long))
+   sap bytes))
+
+(defun jit-vm-free (vm)
+  "Release a JIT-VM's native memory (context, scratchpad, code)."
+  (%munmap (jit-vm-ctx vm) +ctx-bytes+)
+  (%munmap (jit-vm-sp-sap vm) 2097152)
+  (%munmap (jit-vm-code vm) 65536)
+  (setf (jit-vm-ctx vm) (sb-sys:int-sap 0)
+        (jit-vm-sp-sap vm) (sb-sys:int-sap 0)
+        (jit-vm-code vm) (sb-sys:int-sap 0))
+  nil)
