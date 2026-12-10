@@ -70,11 +70,14 @@
 (defmacro d->u64 (d) `(ldb (byte 64 0) (sb-kernel:double-float-bits ,d)))
 (defmacro u64->d (u) `(sb-kernel:%make-double-float (sb-c::mask-signed-field 64 ,u)))
 
+(declaim (inline small-positive-float-bits float-mask))
 (defun small-positive-float-bits (entropy)
+  (declare (type u64 entropy))
   (logior (ash (logand (+ (ash entropy -59) 1023) #x7ff) 52)
           (logand entropy (1- (ash 1 52)))))
 
 (defun float-mask (entropy)
+  (declare (type u64 entropy))
   (logior (logand entropy (1- (ash 1 22)))
           (ash (logior #x300 (ash (ash entropy -60) 4)) 52)))
 
@@ -82,8 +85,13 @@
 
 (defun decode-program (vm)
   "Configure VM from its program buffer (spec 4.5) and decode the instructions."
+  (declare (optimize speed (safety 0)))
   (let ((p (vm-prog vm)) (fl (vm-fl vm))
-        (usage (make-array 8 :initial-element -1)))
+        (usage (make-array 8 :element-type 'fixnum :initial-element -1))
+        (ops (vm-op vm)) (dsts (vm-dst vm)) (srcs (vm-src vm)) (imms (vm-imm vm))
+        (masks (vm-mask vm)) (auxs (vm-aux vm)) (table *opcode-table*))
+    (declare (type words p imms) (type f64s fl) (type fixnums usage ops dsts srcs masks auxs)
+             (type simple-vector table) (dynamic-extent usage))
     (dotimes (i 8)
       (setf (aref fl (+ 16 i)) (u64->d (small-positive-float-bits (aref p i)))))
     (setf (vm-ma vm) (logand (aref p 8) +cache-line-align-mask+)
@@ -96,14 +104,16 @@
     (dotimes (i +program-size+)
       (let* ((w (aref p (+ 16 i)))
              (opcode (ldb (byte 8 0) w))
-             (dst (mod (ldb (byte 8 8) w) 8))
-             (src (mod (ldb (byte 8 16) w) 8))
+             (dst (ldb (byte 3 8) w))
+             (src (ldb (byte 3 16) w))
              (mod (ldb (byte 8 24) w))
              (imm32 (ldb (byte 32 32) w))
              (simm (sext32 imm32))
              (mem-mask (if (zerop (ldb (byte 2 0) mod)) +l2-mask+ +l1-mask+))
-             (name (aref *opcode-table* opcode))
+             (name (svref table opcode))
              (o 0) (d dst) (s src) (imm 0) (mask 0) (aux 0))
+        (declare (type u64 w simm imm) (type fixnum opcode dst src mod o d s mask aux)
+                 (type (unsigned-byte 32) imm32))
         (macrolet ((mem-op (opname)
                      `(setf o (op ,opname) imm simm
                             s (if (/= src dst) src +zero-reg+)
@@ -127,7 +137,7 @@
             (:imulh-m (mem-op :imulh-m))
             (:ismulh-r (setf o (op :ismulh-r) (aref usage dst) i))
             (:ismulh-m (mem-op :ismulh-m))
-            (:imul-rcp (if (zero-or-power-of-2-p imm32)
+            (:imul-rcp (if (zerop (logand imm32 (1- imm32)))
                            (setf o (op :nop))
                            (setf o (op :imul-i) imm (reciprocal imm32) (aref usage dst) i)))
             (:ineg-r (setf o (op :ineg-r) (aref usage dst) i))
@@ -149,15 +159,16 @@
             (:fsqrt-r (setf o (op :fsqrt-r) d (+ 8 (* 2 (mod dst 4)))))
             (:cbranch
              (let* ((shift (+ (ldb (byte 4 4) mod) 8))
-                    (c (logior simm (ash 1 shift))))
-               (setf c (logand c (lognot (ash 1 (1- shift)))))
+                    (c (logand (logior simm (ash 1 shift)) (ldb (byte 64 0) (lognot (ash 1 (1- shift)))))))
+               (declare (type (integer 8 23) shift) (type u64 c))
                (setf o (op :cbranch) imm c mask (ash 255 shift) aux (aref usage dst))
                (fill usage i)))
             (:cfround (setf o (op :cfround) imm (logand imm32 63)))
             (:istore (setf o (op :istore) imm simm
                            mask (if (>= (ldb (byte 4 4) mod) 14) +l3-mask+ mem-mask))))
-          (setf (aref (vm-op vm) i) o (aref (vm-dst vm) i) d (aref (vm-src vm) i) s
-                (aref (vm-imm vm) i) imm (aref (vm-mask vm) i) mask (aref (vm-aux vm) i) aux))))))
+          (setf (aref ops i) o (aref dsts i) d (aref srcs i) s
+                (aref imms i) imm (aref masks i) mask (aref auxs i) aux))))
+    vm))
 
 ;;; --- execution ------------------------------------------------------------
 

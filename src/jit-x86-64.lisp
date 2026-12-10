@@ -111,103 +111,127 @@ two probes and record where the immediate lives."
 (sb-ext:defglobal **templates** (make-hash-table :test 'equal :synchronized t))
 
 (defmacro deftemplate-key (key (imm &key wide) &body insts)
-  "The template for KEY, assembling INSTS (with IMM bound to the probe) on first use."
-  `(or (gethash ,key **templates**)
-       (setf (gethash ,key **templates**)
-             (make-template-from (lambda (,imm) (declare (ignorable ,imm)) (with-regs (asm ,@insts)))
-                                 ,wide))))
+  "The template for KEY, assembling INSTS (with IMM bound to the probe) on first use.
+KEY is only used for the shared table; callers look up their own cache first."
+  `(let ((k ,key))
+     (or (gethash k **templates**)
+         (setf (gethash k **templates**)
+               (make-template-from (lambda (,imm) (declare (ignorable ,imm)) (with-regs (asm ,@insts)))
+                                   ,wide)))))
+
+(declaim (inline template-key))
+(defun template-key (op d s x m const)
+  "A fixnum naming an instruction shape: op 6 bits, d 5, s 5, x 6, m 3, const 1."
+  (logior op (ash d 6) (ash s 11) (ash x 16) (ash m 22) (if const (ash 1 25) 0)))
+
+(defun mask-code (mask)
+  (case mask (#.+l1-mask+ 1) (#.+l2-mask+ 2) (#.+l3-mask+ 3) (t 0)))
 
 ;;; --- per-instruction templates --------------------------------------------
 
-(defun %addr (src mask imm)
-  "Emit address computation into eax for [src + imm] & mask (src a VM register)."
-  (declare (ignore src mask imm)))
+(declaim (inline instruction-key))
+(defun instruction-key (op d s mask x)
+  "Fixnum key of an instruction shape.  X is the shift / rotation count where
+that is part of the shape.  Unused operand fields are zeroed so they don't
+multiply the number of templates."
+  (declare (type fixnum op d s mask x))
+  (case op
+    (#.(op :cbranch) (template-key op d 0 (integer-length (ash mask -8)) 0 nil))
+    ((#.(op :iadd-rs)) (template-key op d s x 0 nil))
+    ((#.(op :iror-i) #.(op :irol-i)) (template-key op d 0 x 0 nil))
+    (#.(op :cfround) (template-key op 0 s x 0 nil))
+    ((#.(op :isub-i) #.(op :imul-i) #.(op :ineg-r) #.(op :ixor-i)
+      #.(op :fswap-r) #.(op :fscal-r) #.(op :fsqrt-r))
+     (template-key op d 0 0 0 nil))
+    (#.(op :nop) (template-key op 0 0 0 0 nil))
+    (t (template-key op d s 0 (mask-code mask) (= s +zero-reg+)))))
 
-(defun instruction-template (op d s mask aux)
-  "Template for one decoded instruction (immediate supplied at patch time)."
+(defun %instruction-template (key op d s mask aux)
   (macrolet ((mem-to (reg &body insts)
                ;; INSTS use (ea 0 rsi REG); address of [r_s + imm] & mask in REG,
                ;; or a constant displacement when s is the zero register.
                `(if (= s +zero-reg+)
-                    (deftemplate-key (list op d s mask :const) (imm)
+                    (deftemplate-key key (imm)
                       ,@(subst '(ea imm rsi) `(ea 0 rsi ,reg) insts :test #'equal))
-                    (deftemplate-key (list op d s mask) (imm)
+                    (deftemplate-key key (imm)
                       (lea :dword ,reg (ea (sb-c::mask-signed-field 32 imm) (%r s)))
                       (and :dword ,reg mask)
                       ,@insts))))
     (ecase op
       (#.(op :iadd-rs)
        (if (= d +register-needs-displacement+)
-           (deftemplate-key (list op d s aux) (imm)
+           (deftemplate-key key (imm)
              (lea (%r d) (ea (sb-c::mask-signed-field 32 imm) (%r d) (%r s) (ash 1 aux))))
-           (deftemplate-key (list op d s aux) (imm)
+           (deftemplate-key key (imm)
              (lea (%r d) (ea 0 (%r d) (%r s) (ash 1 aux))))))
       (#.(op :iadd-m) (mem-to rax (add (%r d) (ea 0 rsi rax))))
-      (#.(op :isub-r) (deftemplate-key (list op d s) (imm) (sub (%r d) (%r s))))
-      (#.(op :isub-i) (deftemplate-key (list op d) (imm) (sub (%r d) (sb-c::mask-signed-field 32 imm))))
+      (#.(op :isub-r) (deftemplate-key key (imm) (sub (%r d) (%r s))))
+      (#.(op :isub-i) (deftemplate-key key (imm) (sub (%r d) (sb-c::mask-signed-field 32 imm))))
       (#.(op :isub-m) (mem-to rax (sub (%r d) (ea 0 rsi rax))))
-      (#.(op :imul-r) (deftemplate-key (list op d s) (imm) (imul (%r d) (%r s))))
-      (#.(op :imul-i) (deftemplate-key (list op d) (imm :wide t)
+      (#.(op :imul-r) (deftemplate-key key (imm) (imul (%r d) (%r s))))
+      (#.(op :imul-i) (deftemplate-key key (imm :wide t)
                         (mov rax imm) (imul (%r d) rax)))
       (#.(op :imul-m) (mem-to rax (imul (%r d) (ea 0 rsi rax))))
-      (#.(op :imulh-r) (deftemplate-key (list op d s) (imm)
+      (#.(op :imulh-r) (deftemplate-key key (imm)
                          (mov rax (%r d)) (mul (%r s)) (mov (%r d) rdx)))
       (#.(op :imulh-m) (mem-to rcx (mov rax (%r d)) (mul :qword (ea 0 rsi rcx)) (mov (%r d) rdx)))
-      (#.(op :ismulh-r) (deftemplate-key (list op d s) (imm)
+      (#.(op :ismulh-r) (deftemplate-key key (imm)
                           (mov rax (%r d)) (imul (%r s)) (mov (%r d) rdx)))
       (#.(op :ismulh-m) (mem-to rcx (mov rax (%r d)) (imul :qword (ea 0 rsi rcx)) (mov (%r d) rdx)))
-      (#.(op :ineg-r) (deftemplate-key (list op d) (imm) (neg (%r d))))
-      (#.(op :ixor-r) (deftemplate-key (list op d s) (imm) (xor (%r d) (%r s))))
-      (#.(op :ixor-i) (deftemplate-key (list op d) (imm) (xor (%r d) (sb-c::mask-signed-field 32 imm))))
+      (#.(op :ineg-r) (deftemplate-key key (imm) (neg (%r d))))
+      (#.(op :ixor-r) (deftemplate-key key (imm) (xor (%r d) (%r s))))
+      (#.(op :ixor-i) (deftemplate-key key (imm) (xor (%r d) (sb-c::mask-signed-field 32 imm))))
       (#.(op :ixor-m) (mem-to rax (xor (%r d) (ea 0 rsi rax))))
-      (#.(op :iror-r) (deftemplate-key (list op d s) (imm) (mov :dword rcx (%r s)) (ror (%r d) :cl)))
-      (#.(op :irol-r) (deftemplate-key (list op d s) (imm) (mov :dword rcx (%r s)) (rol (%r d) :cl)))
+      (#.(op :iror-r) (deftemplate-key key (imm) (mov :dword rcx (%r s)) (ror (%r d) :cl)))
+      (#.(op :irol-r) (deftemplate-key key (imm) (mov :dword rcx (%r s)) (rol (%r d) :cl)))
       ;; rotation counts are part of the key
-      (#.(op :iror-i) (deftemplate-key (list op d aux) (imm) (ror (%r d) aux)))
-      (#.(op :irol-i) (deftemplate-key (list op d aux) (imm) (rol (%r d) aux)))
-      (#.(op :iswap-r) (deftemplate-key (list op d s) (imm) (xchg (%r d) (%r s))))
-      (#.(op :fswap-r) (deftemplate-key (list op d) (imm)
+      (#.(op :iror-i) (deftemplate-key key (imm) (ror (%r d) aux)))
+      (#.(op :irol-i) (deftemplate-key key (imm) (rol (%r d) aux)))
+      (#.(op :iswap-r) (deftemplate-key key (imm) (xchg (%r d) (%r s))))
+      (#.(op :fswap-r) (deftemplate-key key (imm)
                          (shufpd (%xmm (ash d -1)) (%xmm (ash d -1)) 1)))
-      (#.(op :fadd-r) (deftemplate-key (list op d s) (imm) (addpd (%xmm (ash d -1)) (%xmm (ash s -1)))))
-      (#.(op :fsub-r) (deftemplate-key (list op d s) (imm) (subpd (%xmm (ash d -1)) (%xmm (ash s -1)))))
-      (#.(op :fmul-r) (deftemplate-key (list op d s) (imm) (mulpd (%xmm (ash d -1)) (%xmm (ash s -1)))))
+      (#.(op :fadd-r) (deftemplate-key key (imm) (addpd (%xmm (ash d -1)) (%xmm (ash s -1)))))
+      (#.(op :fsub-r) (deftemplate-key key (imm) (subpd (%xmm (ash d -1)) (%xmm (ash s -1)))))
+      (#.(op :fmul-r) (deftemplate-key key (imm) (mulpd (%xmm (ash d -1)) (%xmm (ash s -1)))))
       (#.(op :fadd-m) (mem-to rax (cvtdq2pd (%xmm 12) (ea 0 rsi rax)) (addpd (%xmm (ash d -1)) (%xmm 12))))
       (#.(op :fsub-m) (mem-to rax (cvtdq2pd (%xmm 12) (ea 0 rsi rax)) (subpd (%xmm (ash d -1)) (%xmm 12))))
       (#.(op :fdiv-m) (mem-to rax (cvtdq2pd (%xmm 12) (ea 0 rsi rax))
                               (andpd (%xmm 12) (%xmm 13)) (orpd (%xmm 12) (%xmm 14))
                               (divpd (%xmm (ash d -1)) (%xmm 12))))
-      (#.(op :fscal-r) (deftemplate-key (list op d) (imm) (xorpd (%xmm (ash d -1)) (%xmm 15))))
-      (#.(op :fsqrt-r) (deftemplate-key (list op d) (imm) (sqrtpd (%xmm (ash d -1)) (%xmm (ash d -1)))))
+      (#.(op :fscal-r) (deftemplate-key key (imm) (xorpd (%xmm (ash d -1)) (%xmm 15))))
+      (#.(op :fsqrt-r) (deftemplate-key key (imm) (sqrtpd (%xmm (ash d -1)) (%xmm (ash d -1)))))
       (#.(op :cfround)
-       (deftemplate-key (list op s aux) (imm)
+       (deftemplate-key key (imm)
          (mov rax (%r s))
          (:lisp (unless (zerop aux) (sb-assem:inst ror rax aux)))
          (and :dword rax 3) (shl :dword rax 13) (or :dword rax +mxcsr-default+)
          (mov :dword (ea +ctx-tmp+ rbp) rax) (ldmxcsr (ea +ctx-tmp+ rbp))))
       (#.(op :istore)
-       (deftemplate-key (list op d s mask) (imm)
+       (deftemplate-key key (imm)
          (lea :dword rax (ea (sb-c::mask-signed-field 32 imm) (%r d)))
          (and :dword rax mask)
          (mov (ea 0 rsi rax) (%r s))))
       (#.(op :cbranch)
        ;; add dst, cimm; test dst, mask; then a rel32 JZ appended by the caller
-       (deftemplate-key (list op d mask) (imm)
+       (deftemplate-key key (imm)
          (add (%r d) (sb-c::mask-signed-field 32 imm))
          (test (%r d) mask)))
-      (#.(op :nop) (deftemplate-key (list op) (imm))))))
+      (#.(op :nop) (deftemplate-key key (imm))))))
 
+(declaim (inline instruction-immediate))
 (defun instruction-immediate (op s imm mask)
   "The value patched into the instruction's template."
-  (cond ((and (member op (list (op :iadd-m) (op :isub-m) (op :imul-m) (op :imulh-m)
-                               (op :ismulh-m) (op :ixor-m)))
-              (= s +zero-reg+))
-         (logand imm mask))
-        (t imm)))
+  (declare (type fixnum op s mask) (type u64 imm))
+  (if (and (= s +zero-reg+)
+           (case op ((#.(op :iadd-m) #.(op :isub-m) #.(op :imul-m) #.(op :imulh-m)
+                      #.(op :ismulh-m) #.(op :ixor-m)) t)))
+      (logand imm mask)
+      imm))
 
 ;;; --- loop header / tail and fixed prologue/epilogue -----------------------
 
 (defun prologue-template ()
-  (deftemplate-key '(:prologue) (imm)
+  (deftemplate-key (ash 1 26) (imm)
     (push rbx) (push rbp) (push r12) (push r13) (push r14) (push r15)
     (mov rbp sb-vm::rdi-tn)
     (stmxcsr (ea +ctx-mxcsr-saved+ rbp)) (ldmxcsr (ea +ctx-mxcsr+ rbp))
@@ -220,7 +244,7 @@ two probes and record where the immediate lives."
     (mov :dword rbx (ea +ctx-iterations+ rbp))))
 
 (defun loop-head-template (rr0 rr1)
-  (deftemplate-key (list :loop-head rr0 rr1) (imm)
+  (deftemplate-key (+ (ash 3 26) (* 8 rr0) rr1) (imm)
     (mov rax (%r rr0)) (xor rax (%r rr1))
     (mov rdx rax) (shr rdx 32)
     (mov :dword rcx (ea +ctx-spa0+ rbp)) (xor :dword rcx rax) (and :dword rcx +l3-mask64+)
@@ -234,7 +258,7 @@ two probes and record where the immediate lives."
                     (sb-assem:inst orpd (%xmm i) (%xmm 14))))))
 
 (defun loop-tail-template (rr2 rr3)
-  (deftemplate-key (list :loop-tail rr2 rr3) (imm)
+  (deftemplate-key (+ (ash 4 26) (* 8 rr2) rr3) (imm)
     (mov rax (%r rr2)) (xor rax (%r rr3))
     (mov :dword rdx (ea +ctx-mx+ rbp)) (xor :dword rdx rax)
     (and :dword rdx +cache-line-align-mask+)
@@ -255,7 +279,7 @@ two probes and record where the immediate lives."
     (dec :dword rbx)))
 
 (defun epilogue-template ()
-  (deftemplate-key '(:epilogue) (imm)
+  (deftemplate-key (ash 2 26) (imm)
     (:lisp (dotimes (i 8) (sb-assem:inst mov (ea (+ +ctx-r+ (* 8 i)) rbp) (%r i))))
     (:lisp (dotimes (i 8) (sb-assem:inst movupd (ea (+ +ctx-fe+ (* 16 i)) rbp) (%xmm i))))
     (stmxcsr (ea +ctx-mxcsr+ rbp)) (ldmxcsr (ea +ctx-mxcsr-saved+ rbp))
@@ -264,12 +288,17 @@ two probes and record where the immediate lives."
 
 ;;; --- program compilation ---------------------------------------------------
 
+(declaim (inline %put-bytes %put-template))
 (defun %put-bytes (sap at bytes)
-  (declare (type octets bytes) (type fixnum at) (optimize speed (safety 0)))
-  (dotimes (i (length bytes) (+ at (length bytes)))
-    (setf (sb-sys:sap-ref-8 sap (+ at i)) (aref bytes i))))
+  (declare (type octets bytes) (type fixnum at) (type sb-sys:system-area-pointer sap)
+           (optimize speed (safety 0)))
+  (let ((n (length bytes)))
+    (dotimes (i n) (setf (sb-sys:sap-ref-8 sap (+ at i)) (aref bytes i)))
+    (+ at n)))
 
 (defun %put-template (sap at tpl imm)
+  (declare (type template tpl) (type fixnum at) (type u64 imm)
+           (type sb-sys:system-area-pointer sap) (optimize speed (safety 0)))
   (let ((end (%put-bytes sap at (template-bytes tpl))))
     (case (template-patch-size tpl)
       (4 (setf (sb-sys:sap-ref-32 sap (+ at (template-patch-at tpl))) (ldb (byte 32 0) imm)))
@@ -284,30 +313,40 @@ two probes and record where the immediate lives."
   (+ at 6))
 
 (defun jit-compile-program (vm code)
-  "Write native code for VM's decoded program into the CODE buffer (a SAP)."
+  "Write native code for VM's decoded program into the CODE buffer (a SAP).
+Allocation-free once the VM's template cache is warm."
+  (declare (optimize speed (safety 0)) (type sb-sys:system-area-pointer code))
   (let* ((ops (vm-op vm)) (dsts (vm-dst vm)) (srcs (vm-src vm)) (imms (vm-imm vm))
          (masks (vm-mask vm)) (auxs (vm-aux vm)) (rr (vm-read-regs vm))
-         (starts (make-array (1+ +program-size+) :element-type 'fixnum))
-         (fixups '())
+         (starts (jit-vm-starts vm)) (fixups (jit-vm-fixups vm)) (nfix 0)
+         (cache (jit-vm-templates vm))
          (at 0))
+    (declare (type fixnums ops dsts srcs masks auxs rr starts fixups) (type words imms)
+             (type fixnum at nfix) (type hash-table cache))
     (setf at (%put-template code at (prologue-template) 0))
     (let ((loop-top at))
       (setf at (%put-template code at (loop-head-template (aref rr 0) (aref rr 1)) 0))
       (dotimes (pc +program-size+)
         (setf (aref starts pc) at)
         (let* ((op (aref ops pc)) (d (aref dsts pc)) (s (aref srcs pc))
-               (mask (aref masks pc)) (aux (aref auxs pc))
-               (tpl (instruction-template op d s mask (if (= op (op :iadd-rs)) aux
-                                                          (if (member op (list (op :iror-i) (op :irol-i)))
-                                                              (logand (aref imms pc) 63)
-                                                              (if (= op (op :cfround)) (aref imms pc) aux))))))
-          (setf at (%put-template code at tpl (instruction-immediate op s (aref imms pc) mask)))
+               (mask (aref masks pc)) (aux (aref auxs pc)) (imm (aref imms pc))
+               (x (case op
+                    (#.(op :iadd-rs) aux)
+                    ((#.(op :iror-i) #.(op :irol-i)) (logand imm 63))
+                    (#.(op :cfround) imm)
+                    (t 0)))
+               (key (instruction-key op d s mask x))
+               (tpl (or (gethash key cache)
+                        (setf (gethash key cache) (%instruction-template key op d s mask x)))))
+          (declare (type fixnum op d s mask aux x key))
+          (setf at (%put-template code at tpl (instruction-immediate op s imm mask)))
           (when (= op (op :cbranch))
-            (push (cons at (1+ aux)) fixups)       ; jump to the instruction after the target
+            (setf (aref fixups nfix) at (aref fixups (1+ nfix)) (1+ aux))
+            (incf nfix 2)
             (setf at (+ at 6)))))
       (setf (aref starts +program-size+) at)
-      (loop for (where . target-pc) in fixups
-            do (%put-rel32-jump code where #x84 (aref starts target-pc)))
+      (loop for i of-type fixnum from 0 below nfix by 2
+            do (%put-rel32-jump code (aref fixups i) #x84 (aref starts (aref fixups (1+ i)))))
       (setf at (%put-template code at (loop-tail-template (aref rr 2) (aref rr 3)) 0))
       (setf at (%put-rel32-jump code at #x85 loop-top)))
     (%put-template code at (epilogue-template) 0)))
@@ -363,6 +402,7 @@ two probes and record where the immediate lives."
            (ret))))))
 
 (sb-ext:defglobal **aes-page** nil)
+(sb-ext:defglobal **aes-hash-sap** nil)
 
 (defun aes-page ()
   "Executable page holding the AES routines: returns (values fill-sap hash-sap)."
@@ -371,15 +411,23 @@ two probes and record where the immediate lives."
       (let ((page (%mmap-exec 4096)))
         (%put-bytes page 0 fill)
         (%put-bytes page 2048 hash)
-        (setf **aes-page** page))))
-  (values **aes-page** (sb-sys:sap+ **aes-page** 2048)))
+        (setf **aes-hash-sap** (sb-sys:sap+ page 2048)
+              **aes-page** page))))
+  (values **aes-page** **aes-hash-sap**))
 
 ;;; --- the JIT VM -------------------------------------------------------------
 
 (defstruct (jit-vm (:include vm) (:constructor %make-jit-vm))
   (ctx (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
   (sp-sap (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
-  (code (sb-sys:int-sap 0) :type sb-sys:system-area-pointer))
+  (code (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
+  (templates (make-hash-table) :type hash-table)          ; per-VM, unsynchronized
+  (starts (make-array (1+ +program-size+) :element-type 'fixnum) :type fixnums)
+  (fixups (make-array (* 2 +program-size+) :element-type 'fixnum) :type fixnums)
+  (h (words 8) :type words)
+  (buf (octets 128) :type octets)
+  (input (octets 256) :type octets)
+  (out (octets 32) :type octets))
 
 (defun make-jit-vm (cache dataset)
   "A VM that runs programs as native code.  Needs the full DATASET."
@@ -417,16 +465,22 @@ two probes and record where the immediate lives."
     (dotimes (i 16)
       (setf (aref fl i) (u64->d (sb-sys:sap-ref-64 ctx (+ +ctx-fe+ (* 8 i))))))))
 
-(defun jit-hash (vm input)
-  "RandomX hash of INPUT on a JIT-VM (full Dataset mode)."
+(defmacro %call-aes (fn-sap ctx sp blocks)
+  `(sb-alien:alien-funcall
+    (sb-alien:sap-alien ,fn-sap (function sb-alien:void sb-sys:system-area-pointer
+                                          sb-sys:system-area-pointer sb-alien:unsigned-long))
+    ,ctx ,sp ,blocks))
+
+(defun jit-hash-octets (vm data len)
+  "RandomX hash of DATA[0,LEN) on a JIT-VM; the 32-octet result is (jit-vm-out vm).
+Allocation-free."
+  (declare (type octets data) (type fixnum len))
   (multiple-value-bind (fill-sap hash-sap) (aes-page)
-    (let ((ctx (jit-vm-ctx vm)) (temp (vm-temp vm)))
-      (replace temp (octets->words (blake2b 64 (to-octets input))))
+    (let ((ctx (jit-vm-ctx vm)) (temp (vm-temp vm)) (h (jit-vm-h vm)) (buf (jit-vm-buf vm)))
+      (blake2b-words 64 data 0 len h buf)
+      (replace temp h)
       (dotimes (i 8) (setf (sb-sys:sap-ref-64 ctx (+ +ctx-aes-state+ (* 8 i))) (aref temp i)))
-      (sb-alien:alien-funcall
-       (sb-alien:sap-alien fill-sap (function sb-alien:void sb-sys:system-area-pointer
-                                              sb-sys:system-area-pointer sb-alien:unsigned-long))
-       ctx (jit-vm-sp-sap vm) (floor 2097152 64))
+      (%call-aes fill-sap ctx (jit-vm-sp-sap vm) (floor 2097152 64))
       (dotimes (i 8) (setf (aref temp i) (sb-sys:sap-ref-64 ctx (+ +ctx-aes-state+ (* 8 i)))))
       (setf (sb-sys:sap-ref-32 ctx +ctx-mxcsr+) +mxcsr-default+)
       (dotimes (chain +program-count+)
@@ -434,11 +488,16 @@ two probes and record where the immediate lives."
         (decode-program vm)
         (jit-run-program vm)
         (when (< chain (1- +program-count+))
-          (replace temp (octets->words (blake2b 64 (register-file vm))))))
-      (sb-alien:alien-funcall
-       (sb-alien:sap-alien hash-sap (function sb-alien:void sb-sys:system-area-pointer
-                                              sb-sys:system-area-pointer sb-alien:unsigned-long))
-       ctx (jit-vm-sp-sap vm) (floor 2097152 64))
-      (let ((rf (register-file vm)))
+          (blake2b-words 64 (register-file vm) 0 256 h buf)
+          (replace temp h)))
+      (%call-aes hash-sap ctx (jit-vm-sp-sap vm) (floor 2097152 64))
+      (let ((rf (register-file vm)) (out (jit-vm-out vm)))
         (dotimes (i 64) (setf (aref rf (+ 192 i)) (sb-sys:sap-ref-8 ctx (+ +ctx-aes-out+ i))))
-        (blake2b 32 rf)))))
+        (blake2b-words 32 rf 0 256 h buf)
+        (dotimes (i 4) (store64 out (* 8 i) (aref h i)))
+        out))))
+
+(defun jit-hash (vm input)
+  "RandomX hash (fresh 32 octets) of INPUT (string or octets) on a JIT-VM."
+  (let ((data (to-octets input)))
+    (copy-seq (jit-hash-octets vm data (length data)))))

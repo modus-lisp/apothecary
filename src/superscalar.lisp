@@ -32,9 +32,16 @@
 
 ;;; --- reciprocal -----------------------------------------------------------
 
+(declaim (inline reciprocal))
 (defun reciprocal (divisor)
-  "2^x / DIVISOR for the largest x with a result below 2^64 (DIVISOR not 0 or 2^n)."
-  (floor (ash 1 (+ 63 (integer-length divisor))) divisor))
+  "2^x / DIVISOR for the largest x with a result below 2^64 (DIVISOR not 0 or 2^n).
+Word arithmetic only, as in RandomX's reciprocal.c."
+  (declare (type (unsigned-byte 32) divisor) (optimize speed (safety 0)))
+  (let ((shift (integer-length divisor)))
+    (multiple-value-bind (q r) (floor (ash 1 63) divisor)
+      (declare (type u64 q r))
+      (ldb (byte 64 0) (+ (ldb (byte 64 0) (ash q shift))
+                          (floor (the u64 (ash r shift)) divisor))))))
 
 (defun zero-or-power-of-2-p (x) (zerop (logand x (1- x))))
 

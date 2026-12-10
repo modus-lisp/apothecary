@@ -93,3 +93,22 @@
 
 (defun blake2b-into (out out-start out-len data &key (start 0) (end (length data)))
   (replace out (blake2b out-len data :start start :end end) :start1 out-start))
+
+(defun blake2b-words (out-len data start end h buf)
+  "Allocation-free BLAKE2b: the digest is left in H (8 words, little-endian
+octet order).  BUF is a 128-octet scratch block."
+  (declare (type octets data buf) (type words h) (type fixnum out-len start end)
+           (optimize speed (safety 0)))
+  (replace h +blake2b-iv+)
+  (setf (aref h 0) (logxor (aref h 0) #x01010000 out-len))
+  (let ((pos start) (counter 0))
+    (declare (type fixnum pos) (type u64 counter))
+    (loop while (> (- end pos) 128)
+          do (incf counter 128)
+             (blake2b-compress h data pos counter nil)
+             (incf pos 128))
+    (fill buf 0)
+    (replace buf data :start2 pos :end2 end)
+    (incf counter (- end pos))
+    (blake2b-compress h buf 0 counter t))
+  h)
