@@ -59,7 +59,14 @@
          (data-dir (let ((d (or (opt o "data-dir") "./data")))
                      (if (char= (char d (1- (length d))) #\/) d (concatenate 'string d "/"))))
          (no-listen (opt o "no-listen")))
-    (when (opt o "prune") (die "--prune is not supported by apothecary yet"))
+    (let ((prune (opt o "prune")))
+      (when prune
+        (let ((n (ignore-errors (parse-integer prune))))
+          (unless (and n (>= n 0)) (die "invalid value '~a' for '--prune <PRUNE>': invalid digit found in string" prune))
+          (when (< n 288)
+            (die "--prune ~d is too small: must be >= 288 blocks (deeper reorgs would be impossible)" n))
+          (when (opt o "txindex")
+            (die "--txindex cannot be combined with --prune (pruned nodes discard historical block bodies needed by get_tx)")))))
     (when (opt o "log-level") (setf apothecary.p2p:*log-level* (parse-integer (opt o "log-level"))))
     (setf apothecary.p2p:*log-stream* *standard-output*)
     (ensure-directories-exist data-dir)
@@ -69,10 +76,14 @@
                   :external-addr (opt o "external-addr")
                   :max-inbound (let ((m (opt o "max-inbound"))) (and m (parse-integer m)))
                   :seed-mode (and (not no-listen) (opt o "seed-mode"))
-                  :seeds (opts o "seed") :no-dns-seeds (opt o "no-dns-seeds")))
+                  :seeds (opts o "seed") :no-dns-seeds (opt o "no-dns-seeds")
+                  :prune (let ((p (opt o "prune"))) (and p (parse-integer p)))))
+           (pruned (apothecary.chain:chain-pruned-below (apothecary.p2p:node-chain node)))
            (rpc-token (handler-case (apothecary.rpc:resolve-static-rpc-token
                                      (opt o "rpc-token") (sb-posix:getenv "SCRUPLE_RPC_TOKEN"))
                         (error (e) (die "~a" e)))))
+      (when (and (opt o "txindex") (plusp pruned))
+        (die "--txindex cannot be enabled on a pruned database (pruned_below_height=~d)" pruned))
       (apothecary.rpc:start-rpc node :bind (opt o "rpc") :data-dir data-dir
                                      :token rpc-token
                                      :cookie-path (opt o "rpc-cookie") :txindex (opt o "txindex"))

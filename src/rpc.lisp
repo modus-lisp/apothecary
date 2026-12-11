@@ -1539,7 +1539,7 @@ fewest digits that reads back as X (what ryu prints), subnormals included."
                       "mempool_len" (mempool-len cs)
                       "mempool_bytes" (mempool-bytes cs)
                       "utxo_count" (chain-utxo-count cs)
-                      "pruned_below_height" 0
+                      "pruned_below_height" (chain-pruned-below cs)
                       "next_target_bits" (format nil "0x~(~8,'0x~)" (chain-next-target-bits cs))
                       "peers" (arr peers)
                       "connected_peers" connected
@@ -1648,8 +1648,9 @@ fewest digits that reads back as X (what ryu prints), subnormals included."
       (dotimes (attempt 3)
         (setf confirmed '() nconf 0)
         (let ((changed nil))
-          (multiple-value-bind (tip tip-hash) (with-chain (node) (values (chain-height cs) (chain-tip-hash cs)))
-            (let ((cur-high tip) (min-h 0))
+          (multiple-value-bind (tip tip-hash min-h)
+              (with-chain (node) (values (chain-height cs) (chain-tip-hash cs) (chain-pruned-below cs)))
+            (let ((cur-high tip))
               (loop
                 (when (node-shutting-down-p node) (return-from build-address-history :shutdown))
                 (let* ((cur-low (max min-h (- cur-high (1- +address-history-lock-batch+))))
@@ -1834,7 +1835,12 @@ fewest digits that reads back as X (what ryu prints), subnormals included."
               (multiple-value-bind (blk resolved-height)
                   (cond (height
                          (let ((b (chain-block-at-height cs height)))
-                           (unless b (return-from rpc-get-block (err-resp "block not found at height ~d" height)))
+                           (unless b
+                             (when (and (< height (chain-pruned-below cs)) (chain-hash-at-height cs height))
+                               (return-from rpc-get-block
+                                 (err-resp "block at height ~d has been pruned (pruned_below_height=~d)"
+                                           height (chain-pruned-below cs))))
+                             (return-from rpc-get-block (err-resp "block not found at height ~d" height)))
                            (values b height)))
                         (hash-param
                          (multiple-value-bind (raw err) (hex-decode hash-param)

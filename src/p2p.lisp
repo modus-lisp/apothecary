@@ -2110,13 +2110,14 @@ first relayed block is not held up by it."
     (:devnet (values 18333 '()))))
 
 (defun start-node (&key (network :mainnet) data-dir peers listen external-addr max-inbound
-                     seed-mode seeds no-dns-seeds)
+                     seed-mode seeds no-dns-seeds prune)
   "Open the store under DATA-DIR and start P2P like `scruple node`.
 PEERS are explicit --peer addresses. LISTEN is the bind address (e.g. \"0.0.0.0:18333\");
 NIL means no listener, like --no-listen (HELLO then advertises the empty address).
-SEEDS are extra DNS seeds, followed by the built-in ones unless NO-DNS-SEEDS."
+SEEDS are extra DNS seeds, followed by the built-in ones unless NO-DNS-SEEDS.
+PRUNE is --prune N (keep the last N block bodies)."
   (let* ((params (find-network network))
-         (store (open-store data-dir params))
+         (store (open-store data-dir params :prune prune))
          (max-in (if listen (min +max-inbound-hard-limit+ (or max-inbound (if seed-mode +seed-mode-max-inbound+ +max-inbound+))) 0))
          (ext (let ((e (and external-addr (string-trim " " external-addr))))
                 (and e (plusp (length e)) (<= (utf8-length e) +max-advertised-addr-len+) e)))

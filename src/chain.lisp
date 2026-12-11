@@ -45,7 +45,8 @@
    ;; RPC-side indexes and lookups (rpc.lisp)
    #:chain-utxos-for-addresses #:chain-seen-addresses #:chain-txindex-enabled-p
    #:chain-tx-location #:chain-resolve-block-prevouts #:chain-next-target-bits
-   #:chain-clock-skew-warnings #:note-clock-skew-warning #:chain-undo-spent))
+   #:chain-clock-skew-warnings #:note-clock-skew-warning #:chain-undo-spent
+   #:chain-prune-keep #:chain-pruned-below #:set-prune-keep))
 
 (in-package #:apothecary.chain)
 
@@ -447,7 +448,10 @@ Returns the undo log."
    (addr-utxos :initform (make-hash-table :test 'equalp) :reader chain-addr-utxos)   ; addr hash -> {outpoint key}
    (seen-addrs :initform (make-hash-table :test 'equalp) :reader chain-seen-addrs)   ; addr hash -> t
    (txindex :initform nil :accessor chain-txindex)                                    ; nil or txid -> (height . tx-index)
-   (clock-skew-warnings :initform 0 :accessor chain-clock-skew-warnings)))
+   (clock-skew-warnings :initform 0 :accessor chain-clock-skew-warnings)
+   ;; --prune N (chain.rs prune_keep_blocks / storage.rs META_PRUNED_BELOW_HEIGHT)
+   (prune-keep :initform nil :accessor chain-prune-keep)
+   (pruned-below :initform 0 :accessor chain-pruned-below)))
 
 ;;; A small FIFO queue (Rust VecDeque) for the mempool's bounded order lists.
 (defclass fifo ()
@@ -514,7 +518,9 @@ Returns the undo log."
 (defun chain-get-block (cs hash) (gethash hash (chain-blocks cs)))
 (defun chain-block-at-height (cs h) (let ((x (chain-hash-at-height cs h))) (and x (chain-get-block cs x))))
 (defun chain-has-header-p (cs hash) (and (chain-entry cs hash) t))
-(defun chain-has-block-p (cs hash) (let ((e (chain-entry cs hash))) (and e (entry-body-validated-p e))))
+(defun chain-has-block-p (cs hash)
+  "Body validated and still stored (chain.rs has_block: false once pruned)."
+  (let ((e (chain-entry cs hash))) (and e (entry-body-validated-p e) (gethash hash (chain-blocks cs)) t)))
 
 (defun active-p (cs e) (equalp (chain-hash-at-height cs (entry-height e)) (entry-hash e)))
 (defun on-best-p (cs e) (equalp (best-hash-at cs (entry-height e)) (entry-hash e)))
@@ -728,6 +734,13 @@ call's share of what take-confirmed-txids / take-reorg-requeued-txs drain."
               (unless extends-tip
                 (multiple-value-bind (fh rollback sides) (find-reorg-path cs (entry-hash parent))
                   (setf fork-height fh side sides rolled-back rollback)
+                  (flet ((pruned-reorg ()
+                           (chain-fail :pruned-reorg "cannot reorg to height ~d below pruned height ~d"
+                                       fh (chain-pruned-below cs))))
+                    (when (and rollback (< (1+ fh) (chain-pruned-below cs))) (pruned-reorg))
+                    (dolist (x (append rollback sides))
+                      (unless (and (gethash x (chain-blocks cs)) (or (member x sides) (gethash x (chain-undos cs))))
+                        (pruned-reorg))))
                   (dolist (rb rollback)
                     (overlay-rollback ov (gethash rb (chain-undos cs)))
                     (when became-tip
@@ -766,12 +779,32 @@ call's share of what take-confirmed-txids / take-reorg-requeued-txs drain."
                   (setf (fill-pointer active) (1+ fork-height))
                   (dolist (sh side) (vector-push-extend sh active))
                   (vector-push-extend hash active))
-                (setf (chain-tip cs) e))
+                (setf (chain-tip cs) e)
+                (prune-active-blocks cs))
               (if became-tip
                   (let ((confirmed (nreverse confirmed)))
                     (values height t confirmed
                             (mempool-after-connect cs confirmed (nreverse disconnected))))
                   (values height nil '() '())))))))))
+
+(defun prune-active-blocks (cs)
+  "storage.rs commit: with --prune N keep the last N active bodies (plus genesis); drop
+older bodies and undo logs and advance pruned-below."
+  (let ((keep (chain-prune-keep cs)) (tip (chain-height cs)))
+    (when keep
+      (let ((keep (max 1 keep)))
+        (when (> tip keep)
+          (let ((target (1+ (- tip keep))))
+            (when (> target (chain-pruned-below cs))
+              (loop for h from (max 1 (chain-pruned-below cs)) below target
+                    for x = (chain-hash-at-height cs h)
+                    when x do (remhash x (chain-blocks cs)) (remhash x (chain-undos cs)))
+              (setf (chain-pruned-below cs) target))))))))
+
+(defun set-prune-keep (cs keep)
+  "Enable --prune KEEP and prune now (chain.rs open: reopened with a tighter window)."
+  (setf (chain-prune-keep cs) keep)
+  (prune-active-blocks cs))
 
 (defun confirmed-txids-in-block (block)
   "Txids of BLOCK's non-coinbase transactions (chain.rs confirmed_txids_in_block)."
