@@ -1,0 +1,13 @@
+Verify collected threshold signatures on a PartialTx JSON, assemble the canonical Transaction, and optionally broadcast
+
+Usage: scruple multisig finalize [OPTIONS] --in <INPUT>
+
+Options:
+      --network <NETWORK>    Optional network preset for default RPC port (`testnet` -> 28332) [possible values: mainnet, testnet, devnet]
+      --in <INPUT>           Input PartialTx JSON path
+      --broadcast            Broadcast the finalized transaction to a running node via `submit_tx` RPC
+      --fast-fluff           Bypass Dandelion++ stem delay when broadcasting (recommended for 0-conf POS commerce)
+      --rpc <RPC>            
+      --data-dir <DATA_DIR>  Node data directory (reads <data-dir>/.cookie automatically when --broadcast is set) [default: ./data]
+      --cookie <COOKIE>      Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+  -h, --help                 Print help (see more with '--help')

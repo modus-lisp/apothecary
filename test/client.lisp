@@ -38,7 +38,12 @@
                   (slurp (format nil "genesis-~a.txt" n)))))
 (check "genesis defaults to mainnet"
        (string= (captured (lambda () (cmd-genesis '()))) (slurp "genesis-mainnet.txt")))
-(check "--help" (string= +usage+ (slurp "help.txt")))
+(check "help texts: top level and every subcommand are present"
+       (every (lambda (path) (search (format nil "Usage: scruple~{ ~a~}" path) (help-text path)))
+              '(("genesis") ("info") ("node") ("mine") ("balance") ("send") ("bump-fee")
+                ("wallet" "new") ("wallet" "list") ("multisig" "sign"))))
+(check "usage line from help text"
+       (string= (command-usage '("send")) "scruple send [OPTIONS] --to <TO>"))
 
 ;;; serde_json::to_string_pretty
 (check "pretty: nested, keys sorted"

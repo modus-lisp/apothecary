@@ -1,0 +1,32 @@
+Show mature, immature, and pending outgoing balances for a wallet
+
+Usage: scruple balance [OPTIONS]
+
+Options:
+      --network <NETWORK>
+          Optional network preset for default RPC port (`testnet` -> 28332)
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+
+      --rpc <RPC>
+          
+
+      --data-dir <DATA_DIR>
+          Node data directory (reads <data-dir>/.cookie automatically)
+          
+          [default: ./data]
+
+      --cookie <COOKIE>
+          Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+
+      --wallet <WALLET>
+          [default: ./wallet.json]
+
+      --passphrase <PASSPHRASE>
+          Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+
+  -h, --help
+          Print help (see a summary with '-h')

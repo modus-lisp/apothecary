@@ -1,0 +1,15 @@
+Manage local SQIsign Round-3 HD & encrypted wallets
+
+Usage: scruple wallet <COMMAND>
+
+Commands:
+  new            Create a new HD SQIsign wallet (prints 24-word BIP-39 mnemonic backup) or derive the next address if wallet exists
+  recover        Recover a deterministic SQIsign HD wallet from a 24-word BIP-39 mnemonic
+  rescan         Rescan a running node's UTXO set and ever-seen address index to discover all used receive & change HD addresses
+  clear-pending  Clear local pending outgoing UTXO spend locks (escape hatch if a broadcast tx expired or was dropped)
+  list           List addresses stored in a wallet file
+  pubkey         Print the 83-byte SQIsign public key hex (166 hex chars) for a wallet address index so cosigners can build a multisig vault
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

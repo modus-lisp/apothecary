@@ -1,0 +1,14 @@
+Create a new HD SQIsign wallet (prints 24-word BIP-39 mnemonic backup) or derive the next address if wallet exists
+
+Usage: scruple wallet new [OPTIONS]
+
+Options:
+      --wallet <WALLET>                [default: ./wallet.json]
+      --encrypt                        Prompt (no echo) for a passphrase to encrypt the wallet at rest (Argon2id + ChaCha20-Poly1305)
+      --passphrase <PASSPHRASE>        Encryption passphrase (discouraged: visible in `ps`/shell history; prefer --encrypt or $SCRUPLE_PASSPHRASE)
+      --entropy-dice <ENTROPY_DICE>    Bring-Your-Own-Entropy from 6-sided dice rolls ('1'-'6', whitespace ignored; >= 99 rolls if --no-mix-os-rng)
+      --entropy-coins <ENTROPY_COINS>  Bring-Your-Own-Entropy from coin flips ('0'/'1'/'H'/'T', whitespace ignored; >= 256 flips if --no-mix-os-rng)
+      --entropy-hex <ENTROPY_HEX>      Bring-Your-Own-Entropy from exact 64-character hex (32 bytes)
+      --entropy-text <ENTROPY_TEXT>    Bring-Your-Own-Entropy from arbitrary text (>= 32 bytes if --no-mix-os-rng)
+      --no-mix-os-rng                  Disable mixing 32 bytes of OS RNG with BYOE entropy (pure deterministic user entropy)
+  -h, --help                           Print help

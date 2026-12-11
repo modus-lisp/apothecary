@@ -1,0 +1,13 @@
+Native M-of-N SQIsign multisig (`xsl2:`) address derivation & offline JSON cosigning
+
+Usage: scruple multisig <COMMAND>
+
+Commands:
+  address   Derive a canonical M-of-N SQIsign multisig address from N cosigner public keys
+  propose   Query mature multisig UTXOs from a node and build an unsigned PartialTx JSON file for offline cosigning
+  sign      Offline-sign a PartialTx JSON file with any matching SQIsign cosigner key(s) in a local wallet
+  finalize  Verify collected threshold signatures on a PartialTx JSON, assemble the canonical Transaction, and optionally broadcast
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

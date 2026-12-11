@@ -1,0 +1,59 @@
+Run a full validating node (redb storage + RandomX PoW + SQIsign + P2P + cookie-auth JSON-RPC)
+
+Usage: scruple node [OPTIONS]
+
+Options:
+      --network <NETWORK>
+          Network preset (mainnet, testnet, or devnet)
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+          
+          [default: mainnet]
+
+      --data-dir <DATA_DIR>
+          [default: ./data]
+
+      --p2p <P2P>
+          TCP P2P bind address; apothecary listens only when this is given (e.g. 0.0.0.0:18333 mainnet/devnet, 0.0.0.0:28333 testnet); without it the node is outbound-only
+
+      --rpc <RPC>
+          HTTP JSON-RPC bind address (defaults to 127.0.0.1:<network default_rpc_port>, e.g. 18332 mainnet/devnet, 28332 testnet)
+
+      --external-addr <EXTERNAL_ADDR>
+          Optional explicit public numeric IP:port advertised in P2P HELLO instead of auto-discovery (e.g. 203.0.113.10:18333)
+
+      --no-listen
+          Disable inbound P2P listening and peer discovery announcement (outbound-only private mode)
+
+      --peer <PEERS>
+          Initial explicit peer addresses (repeatable; bypasses /16 subnet diversity for LAN clusters)
+
+      --seed <SEEDS>
+          Extra DNS/bootstrap seed addresses (repeatable, host:port)
+
+      --no-dns-seeds
+          Disable built-in network DNS seed resolution (useful for isolated LAN or offline clusters)
+
+      --max-inbound <MAX_INBOUND>
+          Maximum concurrent inbound P2P peer connections (default 128, or 256 with --seed-mode; max 1024)
+
+      --seed-mode
+          Operate as a scalable bootstrap seed node (raises default --max-inbound to 256, evicts idle inbound peers when full so newcomers are never locked out, and rotates served idle peers once community peers exist)
+
+      --prune <PRUNE>
+          Optional block pruning: keep only the most recent N (>= 288) full blocks (retains all headers & UTXOs)
+
+      --txindex
+          Maintain a persistent txid -> (height, tx_index) index in redb for `get_tx` RPC queries (mutually exclusive with --prune)
+
+      --rpc-cookie <RPC_COOKIE>
+          Optional extra path to write the generated RPC .cookie file (mode 0600); <data-dir>/.cookie is always written
+
+      --rpc-token <RPC_TOKEN>
+          Optional persistent RPC auth token (or path to a 0600 token file) instead of rotating `.cookie` on every restart; must be >= 32 non-whitespace ASCII chars (prefer a file path or $SCRUPLE_RPC_TOKEN over passing the secret inline)
+
+  -h, --help
+          Print help (see a summary with '-h')

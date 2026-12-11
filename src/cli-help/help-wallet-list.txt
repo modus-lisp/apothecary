@@ -1,0 +1,21 @@
+List addresses stored in a wallet file
+
+Usage: scruple wallet list [OPTIONS]
+
+Options:
+      --network <NETWORK>
+          Optional network to also display checksummed Bech32m addresses (`xsl1...`/`txsl1...`/`dxsl1...`)
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+
+      --wallet <WALLET>
+          [default: ./wallet.json]
+
+      --passphrase <PASSPHRASE>
+          Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+
+  -h, --help
+          Print help (see a summary with '-h')

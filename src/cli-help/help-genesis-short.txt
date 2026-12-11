@@ -1,0 +1,7 @@
+Inspect the deterministic Genesis block & RandomX Epoch-0 seed for a network
+
+Usage: scruple genesis [OPTIONS]
+
+Options:
+      --network <NETWORK>  [default: mainnet] [possible values: mainnet, testnet, devnet]
+  -h, --help               Print help (see more with '--help')

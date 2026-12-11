@@ -1,0 +1,8 @@
+Clear local pending outgoing UTXO spend locks (escape hatch if a broadcast tx expired or was dropped)
+
+Usage: scruple wallet clear-pending [OPTIONS]
+
+Options:
+      --wallet <WALLET>          [default: ./wallet.json]
+      --passphrase <PASSPHRASE>  Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+  -h, --help                     Print help

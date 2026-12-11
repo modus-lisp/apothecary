@@ -1,0 +1,21 @@
+Derive a canonical M-of-N SQIsign multisig address from N cosigner public keys
+
+Usage: scruple multisig address [OPTIONS] --threshold <THRESHOLD> --pubkey <PUBKEYS>
+
+Options:
+      --network <NETWORK>
+          Optional network to emit checksummed Bech32m (`xsl1z...`/`txsl1z...`/`dxsl1z...`) instead of legacy `xsl2:` hex
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+
+      --threshold <THRESHOLD>
+          Required signature threshold M (1 <= M <= N <= 15)
+
+      --pubkey <PUBKEYS>
+          83-byte SQIsign public key hex (166 hex chars; repeat N times, sorted canonically)
+
+  -h, --help
+          Print help (see a summary with '-h')

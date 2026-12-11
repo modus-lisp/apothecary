@@ -1,0 +1,59 @@
+Mine RandomX blocks on a running node (multi-threaded, Light or 2 GB Full-Memory mode)
+
+Usage: scruple mine [OPTIONS]
+
+Options:
+      --network <NETWORK>
+          Optional network preset for default RPC port (`testnet` -> 28332)
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+
+      --rpc <RPC>
+          
+
+      --data-dir <DATA_DIR>
+          Node data directory (reads <data-dir>/.cookie automatically)
+          
+          [default: ./data]
+
+      --cookie <COOKIE>
+          Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+
+      --wallet <WALLET>
+          Wallet file (uses first address, or creates a new HD wallet if missing)
+
+      --passphrase <PASSPHRASE>
+          Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+
+      --to <TO>
+          Explicit reward address (Bech32m xsl1.../txsl1.../dxsl1... or legacy xsl1:/xsl2:) (overrides --wallet)
+          
+          [alias: --address]
+
+      --blocks <BLOCKS>
+          Number of blocks to mine (defaults to 1 in RPC mode; unlimited in --continuous mode unless set)
+
+      --continuous
+          Run a continuous local multi-threaded RandomX solo miner (get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
+
+      --pool <POOL>
+          Connect to an external `scruple-pool-v1` mining pool WebSocket URL (`ws://` or `wss://`) instead of local node RPC
+
+      --worker <WORKER>
+          Worker name reported to the mining pool when `--pool` is enabled
+          
+          [default: default]
+
+      --threads <THREADS>
+          Number of CPU worker threads for RandomX mining
+          
+          [default: 1]
+
+      --full-mem
+          Enable RandomX Full-Memory mode (~2 GB RAM dataset shared across threads for 5-10x faster CPU mining)
+
+  -h, --help
+          Print help (see a summary with '-h')

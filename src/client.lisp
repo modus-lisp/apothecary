@@ -18,18 +18,65 @@
 
 ;;; --- errors and exit codes (clap usage errors exit 2, run() errors exit 1) ---------
 
+;; clap's parse errors print `error: <text>`, then (for some kinds) `Usage: <usage>`,
+;; then "For more information, try '--help'."; help text is the reference's, verbatim
+;; (src/cli-help, captured from the reference binary), read in at compile time.
+
 (define-condition cli-error (error)
   ((text :initarg :text :reader cli-error-text)
-   (code :initarg :code :initform 1 :reader cli-error-code))
+   (code :initarg :code :initform 1 :reader cli-error-code)
+   (usage :initarg :usage :initform nil :reader cli-error-usage)
+   (clap :initarg :clap :initform nil :reader cli-error-clap))
   (:report (lambda (c s) (write-string (cli-error-text c) s))))
+
+(defparameter *help-texts*
+  (let ((h (make-hash-table :test 'equal)))
+    (loop for (k . v) in '#.(let ((dir (merge-pathnames "cli-help/" (or *compile-file-truename* *load-truename*))))
+                              (mapcar (lambda (p)
+                                        (with-open-file (s p :external-format :utf-8)
+                                          (let ((str (make-string (file-length s))))
+                                            (cons (pathname-name p) (subseq str 0 (read-sequence str s))))))
+                                      (directory (merge-pathnames "*.txt" dir))))
+          do (setf (gethash k h) v))
+    h)
+  "The reference's --help / -h texts, keyed help[-<command>...][-short].")
+
+(defvar *command-path* '() "The subcommand being parsed, e.g. (\"wallet\" \"list\").")
+
+(defun help-text (path &optional short)
+  (let ((key (format nil "help~{-~a~}" path)))
+    (or (and short (gethash (concatenate 'string key "-short") *help-texts*))
+        (gethash key *help-texts*))))
+
+(defun command-usage (&optional (path *command-path*))
+  "The usage line of PATH's help text, without the `Usage: ` prefix."
+  (let* ((text (or (help-text path) ""))
+         (start (search "Usage: " text)))
+    (and start (subseq text (+ start 7) (position #\Newline text :start start)))))
+
+(defun print-help (path &key short (stream *standard-output*))
+  (write-string (or (help-text path short) "") stream)
+  (finish-output stream))
 
 (defun fail (fmt &rest args)
   "run() returned Err: `error: <text>`, exit 1."
   (error 'cli-error :text (apply #'format nil fmt args) :code 1))
 
 (defun usage-fail (fmt &rest args)
-  "A clap parse error: exit 2."
-  (error 'cli-error :text (apply #'format nil fmt args) :code 2))
+  "A clap value error: exit 2, no usage line."
+  (error 'cli-error :text (apply #'format nil fmt args) :code 2 :clap t))
+
+(defun usage-fail* (fmt &rest args)
+  "A clap error that shows the command's usage line (unexpected argument, repeat, ...)."
+  (error 'cli-error :text (apply #'format nil fmt args) :code 2 :clap t :usage (command-usage)))
+
+(defun missing-required (missing)
+  "clap's missing-required-arguments error. MISSING: list of \"--flag <VALUE>\" strings."
+  (let* ((usage (command-usage))
+         (usage (if usage (let ((p (search " [OPTIONS]" usage)))
+                            (if p (concatenate 'string (subseq usage 0 p) (subseq usage (+ p 10))) usage)))))
+    (error 'cli-error :code 2 :clap t :usage usage
+                      :text (format nil "the following required arguments were not provided:~{~%  ~a~}" missing))))
 
 (defun warn* (fmt &rest args)
   (format *error-output* "~?~%" fmt args)
@@ -37,9 +84,20 @@
 
 ;;; --- argument parsing (clap-shaped) ---------------------------------------------
 
+(defun flag-label (canon)
+  "clap's `--flag <VALUE_NAME>` for CANON, read off the command's help text."
+  (let* ((text (or (help-text *command-path*) ""))
+         (key (format nil "--~a <" canon))
+         (p (search key text)))
+    (if p
+        (subseq text p (1+ (position #\> text :start p)))
+        (format nil "--~a <~:@(~a~)>" canon (substitute #\_ #\- canon)))))
+
+(defparameter +network-values+ "  [possible values: mainnet, testnet, devnet]")
+
 (defun parse-args (args flags)
   "FLAGS: list of (name kind &rest aliases), kind :value, :multi or :flag.
-Returns an alist keyed by canonical name."
+Returns an alist keyed by canonical name.  -h / --help print the command's help."
   (let ((opts '()))
     (loop while args
           do (let* ((a (pop args))
@@ -47,16 +105,29 @@ Returns an alist keyed by canonical name."
                     (name (and (> (length a) 2) (string= "--" a :end2 2) (subseq a 2 eq)))
                     (spec (and name (find-if (lambda (f) (member name (cons (first f) (cddr f)) :test #'string=))
                                              flags))))
+               (when (and (null eq) (member a '("-h" "--help") :test #'string=))
+                 (print-help *command-path* :short (string= a "-h"))
+                 (sb-ext:exit :code 0))
                (unless spec
-                 (usage-fail "unexpected argument '~a' found" a))
-               (let ((canon (first spec)))
+                 (usage-fail* "unexpected argument '~a' found" (if (and name eq) (subseq a 0 eq) a)))
+               (let* ((canon (first spec))
+                      (label (flag-label canon)))
                  (ecase (second spec)
-                   (:flag (when eq (usage-fail "unexpected value for '--~a'" canon))
+                   (:flag (when eq
+                            (error 'cli-error :code 2 :clap t
+                                              :usage (format nil "scruple~{ ~a~} --~a" *command-path* canon)
+                                              :text (format nil "unexpected value '~a' for '--~a' found; no more were expected"
+                                                            (subseq a (1+ eq)) canon)))
                     (push (cons canon t) opts))
                    ((:value :multi)
-                    (let ((v (if eq (subseq a (1+ eq)) (or (pop args) (usage-fail "a value is required for '--~a <~:@(~a~)>' but none was supplied" canon canon)))))
+                    (let ((v (if eq (subseq a (1+ eq)) (pop args))))
+                      (when (or (null v) (zerop (length v))
+                                (and (null eq) (> (length v) 1) (char= (char v 0) #\-)))
+                        (when (and v (null eq) (plusp (length v))) (push v args))
+                        (usage-fail "a value is required for '~a' but none was supplied~:[~;~%~a~]"
+                                    label (string= canon "network") +network-values+))
                       (when (and (eq (second spec) :value) (assoc canon opts :test #'string=))
-                        (usage-fail "the argument '--~a <~:@(~a~)>' cannot be used multiple times" canon canon))
+                        (usage-fail* "the argument '~a' cannot be used multiple times" label))
                       (push (cons canon v) opts)))))))
     (nreverse opts)))
 
@@ -650,23 +721,7 @@ returns the next payout address or NIL (it may signal CLI-ERROR).
 
 ;;; --- wallet subcommands ------------------------------------------------------------------
 
-(defparameter +wallet-usage+
-  "Manage local SQIsign Round-3 HD & encrypted wallets
 
-Usage: scruple wallet <COMMAND>
-
-Commands:
-  new            Create a new HD SQIsign wallet (prints 24-word BIP-39 mnemonic backup) or derive the next address if wallet exists
-  recover        Recover a deterministic SQIsign HD wallet from a 24-word BIP-39 mnemonic
-  rescan         Rescan a running node's UTXO set and ever-seen address index to discover all used receive & change HD addresses
-  clear-pending  Clear local pending outgoing UTXO spend locks (escape hatch if a broadcast tx expired or was dropped)
-  list           List addresses stored in a wallet file
-  pubkey         Print the 83-byte SQIsign public key hex (166 hex chars) for a wallet address index so cosigners can build a multisig vault
-  help           Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help  Print help
-")
 
 (defun cmd-wallet-new (args)
   (let* ((o (parse-args args '(("wallet" :value) ("encrypt" :flag) ("passphrase" :value) ("entropy-dice" :value)
@@ -829,16 +884,27 @@ Options:
 
 (defun cmd-wallet (args)
   (let ((sub (first args)) (rest (rest args)))
-    (cond ((null sub) (write-string +wallet-usage+ *error-output*) (finish-output *error-output*)
-           (sb-ext:exit :code 2 :abort t))
-          ((member sub '("help" "-h" "--help") :test #'string=) (write-string +wallet-usage+))
-          ((string= sub "new") (cmd-wallet-new rest))
-          ((string= sub "recover") (cmd-wallet-recover rest))
-          ((string= sub "rescan") (cmd-wallet-rescan rest))
-          ((string= sub "clear-pending") (cmd-wallet-clear-pending rest))
-          ((string= sub "list") (cmd-wallet-list rest))
-          ((string= sub "pubkey") (cmd-wallet-pubkey rest))
-          (t (usage-fail "unrecognized subcommand '~a'" sub)))))
+    (dispatch-group '("wallet") sub rest
+                    `(("new" . cmd-wallet-new) ("recover" . cmd-wallet-recover) ("rescan" . cmd-wallet-rescan)
+                      ("clear-pending" . cmd-wallet-clear-pending) ("list" . cmd-wallet-list)
+                      ("pubkey" . cmd-wallet-pubkey)))))
+
+(defun dispatch-group (path sub rest table)
+  "clap subcommand dispatch for the group PATH: help forms, no subcommand (help on
+stderr, exit 2), unknown subcommand."
+  (let ((*command-path* path))
+    (cond ((null sub) (print-help path :stream *error-output*) (sb-ext:exit :code 2 :abort t))
+          ((member sub '("-h" "--help") :test #'string=) (print-help path :short (string= sub "-h")))
+          ((string= sub "help")
+           (if (null rest)
+               (print-help path)
+               (let ((full (append path rest)))
+                 (unless (help-text full) (usage-fail* "unrecognized subcommand '~a'" (first rest)))
+                 (print-help full))))
+          ((assoc sub table :test #'string=)
+           (let ((*command-path* (append path (list sub))))
+             (funcall (cdr (assoc sub table :test #'string=)) rest)))
+          (t (usage-fail* "unrecognized subcommand '~a'" sub)))))
 
 ;;; --- balance -----------------------------------------------------------------------------
 
@@ -976,7 +1042,7 @@ Options:
                                        ("send-max" :flag) ("fit-max" :flag) ("fast-fluff" :flag)
                                        ("fee-rate" :value) ("fee" :value) ("coin" :multi)))))
          (_ (unless (opts o "to")
-              (usage-fail "the following required arguments were not provided:~%  --to <TO>")))
+              (missing-required '("--to <TO>"))))
          (fee-rate (check-fee-rate o))
          (network (parse-network (opt o "network")))
          (rpc (resolve-client-rpc-addr (opt o "rpc") network))
@@ -1095,8 +1161,8 @@ Options:
                                      '(("wallet" :value) ("passphrase" :value) ("txid" :value) ("fee-rate" :value)))))
          (_ (let ((missing (remove-if (lambda (n) (opt o n)) '("txid" "fee-rate"))))
               (when missing
-                (usage-fail "the following required arguments were not provided:~{~%  ~a~}"
-                            (mapcar (lambda (n) (if (string= n "txid") "--txid <TXID>" "--fee-rate <FEE_RATE>")) missing)))))
+                (missing-required
+                 (mapcar (lambda (n) (if (string= n "txid") "--txid <TXID>" "--fee-rate <FEE_RATE>")) missing)))))
          (fee-rate (parse-uint (opt o "fee-rate") "--fee-rate <FEE_RATE>"))
          (network (parse-network (opt o "network")))
          (rpc (resolve-client-rpc-addr (opt o "rpc") network))
@@ -1172,7 +1238,8 @@ Options:
          (full-mem (and (opt o "full-mem") t))
          (to (opt o "to")))
     (when (and (opt o "pool") blocks)
-      (usage-fail "the argument '--blocks <BLOCKS>' cannot be used with '--pool <POOL>'"))
+      (error 'cli-error :code 2 :clap t :usage "scruple mine --blocks <BLOCKS>"
+                        :text "the argument '--blocks <BLOCKS>' cannot be used with '--pool <POOL>'"))
     (when (opt o "pool")
       (fail "--pool mining is not supported by the CL node yet (needs the scruple-pool-v1 WebSocket client)"))
     (let ((rpc (resolve-client-rpc-addr (opt o "rpc") network))
@@ -1401,50 +1468,22 @@ else a newly derived one."
 (defparameter +reference-version+ "0.0.6"
   "The reference release whose command line this one follows.")
 
-(defparameter +unsupported+
-  '(("multisig" . "multisig vaults")))
-
-(defparameter +usage+
-  "Scruple (XSL / ℈) — minimalist post-quantum (SQIsign Round-3 + RandomX) UTXO cryptocurrency node
-
-Usage: scruple <COMMAND>
-
-Commands:
-  wallet    Manage local SQIsign Round-3 HD & encrypted wallets
-  multisig  Native M-of-N SQIsign multisig (`xsl2:`) address derivation & offline JSON cosigning
-  node      Run a full validating node (redb storage + RandomX PoW + SQIsign + P2P + cookie-auth JSON-RPC)
-  genesis   Inspect the deterministic Genesis block & RandomX Epoch-0 seed for a network
-  info      Query live chain status from a running node
-  mine      Mine RandomX blocks on a running node (multi-threaded, Light or 2 GB Full-Memory mode)
-  balance   Show mature, immature, and pending outgoing balances for a wallet
-  send      Build, sign (SQIsign Round-3), and broadcast a single or multi-recipient batch transaction
-  bump-fee  Bump the fee of a stuck unconfirmed transaction via Ownership-Proven FSS-RBF (preserves all recipient outputs)
-  help      Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version
-")
 
 (defun run (args)
-  (let ((cmd (first args)) (rest (rest args)))
-    (cond ((or (null cmd) (member cmd '("help" "-h" "--help") :test #'string=))
-           (write-string +usage+)
-           (when (null cmd) (sb-ext:exit :code 2 :abort t)))
-          ((member cmd '("-V" "--version") :test #'string=)
-           (format t "scruple ~a (apothecary)~%" +reference-version+))
-          ((string= cmd "node") (cmd-node rest))
-          ((string= cmd "genesis") (cmd-genesis rest))
-          ((string= cmd "info") (cmd-info rest))
-          ((string= cmd "mine") (cmd-mine rest))
-          ((string= cmd "wallet") (cmd-wallet rest))
-          ((string= cmd "balance") (cmd-balance rest))
-          ((string= cmd "send") (cmd-send rest))
-          ((string= cmd "bump-fee") (cmd-bump-fee rest))
-          ((assoc cmd +unsupported+ :test #'string=)
-           (fail "~a are not supported by the CL node yet (MultisigVault / PartialTx are not ported)"
-                 (cdr (assoc cmd +unsupported+ :test #'string=))))
-          (t (usage-fail "unrecognized subcommand '~a'" cmd)))))
+  (let ((cmd (first args)))
+    (if (and cmd (member cmd '("-V" "--version") :test #'string=))
+        (format t "scruple ~a (apothecary)~%" +reference-version+)
+        (dispatch-group '() cmd (rest args)
+                        `(("node" . cmd-node) ("genesis" . cmd-genesis) ("info" . cmd-info)
+                          ("mine" . cmd-mine) ("wallet" . cmd-wallet-group) ("balance" . cmd-balance)
+                          ("send" . cmd-send) ("bump-fee" . cmd-bump-fee)
+                          ("multisig" . cmd-multisig-group))))))
+
+(defun cmd-wallet-group (args) (cmd-wallet args))
+
+(defun cmd-multisig-group (args)
+  (declare (ignore args))
+  (fail "multisig vaults are not supported by the CL node yet (MultisigVault / PartialTx are not ported)"))
 
 (defun main (args)
   "Run the scruple command line on ARGS and exit like the reference."
@@ -1452,5 +1491,9 @@ Options:
     (cli-error (e)
       (finish-output)
       (format *error-output* "error: ~a~%" (cli-error-text e))
+      (when (cli-error-usage e)
+        (format *error-output* "~%Usage: ~a~%" (cli-error-usage e)))
+      (when (cli-error-clap e)
+        (format *error-output* "~%For more information, try '--help'.~%"))
       (finish-output *error-output*)
       (sb-ext:exit :code (cli-error-code e) :abort t))))

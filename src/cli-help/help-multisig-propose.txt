@@ -1,0 +1,61 @@
+Query mature multisig UTXOs from a node and build an unsigned PartialTx JSON file for offline cosigning
+
+Usage: scruple multisig propose [OPTIONS] --threshold <THRESHOLD> --pubkey <PUBKEYS> --to <TO> --out <OUT>
+
+Options:
+      --network <NETWORK>
+          Optional network preset for default RPC port (`testnet` -> 28332)
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+
+      --rpc <RPC>
+          
+
+      --data-dir <DATA_DIR>
+          Node data directory (reads <data-dir>/.cookie automatically)
+          
+          [default: ./data]
+
+      --cookie <COOKIE>
+          Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+
+      --threshold <THRESHOLD>
+          Required signature threshold M (1 <= M <= N <= 15)
+
+      --pubkey <PUBKEYS>
+          83-byte SQIsign public key hex (166 hex chars; repeat N times)
+
+      --to <TO>
+          Recipient address (Bech32m or legacy `xsl1:`/`xsl2:`)
+
+      --amount <AMOUNT>
+          Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5; omit when using --send-max)
+
+      --send-max
+          Sweep all selected (or all mature) vault UTXOs minus exact fee into 1 output (zero change)
+
+      --fee-rate <FEE_RATE>
+          Fee rate in grains per serialized byte (default 1 = MIN_RELAY_FEE_PER_BYTE)
+          
+          [default: 1]
+
+      --fee <FEE>
+          Optional explicit fee override in Scruples (exact decimal XSL; floored at exact_bytes * --fee-rate)
+
+      --out <OUT>
+          Output path for the unsigned PartialTx JSON file
+
+      --coin <COINS>
+          Explicit vault UTXO(s) to spend (`<height>:<tx_index>:<out_index>`, repeatable coin control)
+
+      --exclude <EXCLUDE>
+          Specific outpoint(s) to exclude from coin selection (`<height>:<tx_index>:<out_index>`, repeatable)
+
+      --ignore-pending
+          Ignore tracked pending multisig outpoints in `<data-dir>/pending-multisig.json`
+
+  -h, --help
+          Print help (see a summary with '-h')

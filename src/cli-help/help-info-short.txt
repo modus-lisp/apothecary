@@ -1,0 +1,10 @@
+Query live chain status from a running node
+
+Usage: scruple info [OPTIONS]
+
+Options:
+      --network <NETWORK>    Optional network preset for default RPC port (`testnet` -> 28332, `mainnet`/`devnet` -> 18332) [possible values: mainnet, testnet, devnet]
+      --rpc <RPC>            
+      --data-dir <DATA_DIR>  Node data directory (reads <data-dir>/.cookie automatically) [default: ./data]
+      --cookie <COOKIE>      Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+  -h, --help                 Print help (see more with '--help')

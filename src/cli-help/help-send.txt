@@ -1,0 +1,58 @@
+Build, sign (SQIsign Round-3), and broadcast a single or multi-recipient batch transaction
+
+Usage: scruple send [OPTIONS] --to <TO>
+
+Options:
+      --network <NETWORK>
+          Optional network preset for default RPC port (`testnet` -> 28332)
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+
+      --rpc <RPC>
+          
+
+      --data-dir <DATA_DIR>
+          Node data directory (reads <data-dir>/.cookie automatically)
+          
+          [default: ./data]
+
+      --cookie <COOKIE>
+          Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+
+      --wallet <WALLET>
+          [default: ./wallet.json]
+
+      --passphrase <PASSPHRASE>
+          Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+
+      --to <TO>
+          Recipient address (`<addr>` with `--amount`/`--send-max`, OR repeatable `<addr>=<XSL>` for multi-recipient batch sends, up to 64 standard outputs)
+
+      --amount <AMOUNT>
+          Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5; omit when using --send-max or --to <addr>=<amount>)
+
+      --send-max
+          Sweep all selected (or all economical mature spendable) UTXOs minus fee into 1 output (zero change)
+
+      --fit-max
+          With --send-max: if wallet holds >~375 unique-address UTXOs exceeding MAX_TX_SIZE, sweep the maximum batch that fits in 1 tx
+
+      --fast-fluff
+          Bypass Dandelion++ stem delay and immediately fluff-broadcast (recommended for 0-conf POS commerce)
+
+      --fee-rate <FEE_RATE>
+          Fee rate in grains per serialized byte (default 1 = MIN_RELAY_FEE_PER_BYTE)
+          
+          [default: 1]
+
+      --fee <FEE>
+          Optional explicit fee override in Scruples (exact decimal XSL; floored at exact_bytes * --fee-rate)
+
+      --coin <COINS>
+          Explicit UTXO(s) to spend (`<height>:<tx_index>:<out_index>`, repeatable coin control)
+
+  -h, --help
+          Print help (see a summary with '-h')

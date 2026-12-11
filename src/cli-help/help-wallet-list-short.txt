@@ -1,0 +1,9 @@
+List addresses stored in a wallet file
+
+Usage: scruple wallet list [OPTIONS]
+
+Options:
+      --network <NETWORK>        Optional network to also display checksummed Bech32m addresses (`xsl1...`/`txsl1...`/`dxsl1...`) [possible values: mainnet, testnet, devnet]
+      --wallet <WALLET>          [default: ./wallet.json]
+      --passphrase <PASSPHRASE>  Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+  -h, --help                     Print help (see more with '--help')

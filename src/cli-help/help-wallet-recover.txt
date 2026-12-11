@@ -1,0 +1,11 @@
+Recover a deterministic SQIsign HD wallet from a 24-word BIP-39 mnemonic
+
+Usage: scruple wallet recover [OPTIONS]
+
+Options:
+      --mnemonic <MNEMONIC>      24-word BIP-39 recovery phrase (omit to be prompted on stdin, keeping it out of shell history)
+      --wallet <WALLET>          Destination wallet file (must not already exist) [default: ./wallet.json]
+      --encrypt                  Prompt (no echo) for a passphrase to encrypt the recovered wallet at rest
+      --passphrase <PASSPHRASE>  Encryption passphrase (discouraged: visible in `ps`/shell history; prefer --encrypt or $SCRUPLE_PASSPHRASE)
+      --gap-limit <GAP_LIMIT>    Initial HD address gap limit to derive [default: 20]
+  -h, --help                     Print help

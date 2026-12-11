@@ -1,0 +1,10 @@
+Offline-sign a PartialTx JSON file with any matching SQIsign cosigner key(s) in a local wallet
+
+Usage: scruple multisig sign [OPTIONS] --in <INPUT>
+
+Options:
+      --in <INPUT>               Input PartialTx JSON path
+      --wallet <WALLET>          Cosigner wallet file [default: ./wallet.json]
+      --passphrase <PASSPHRASE>  Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+      --out <OUT>                Output path for the updated PartialTx JSON (defaults to updating `--in` in place)
+  -h, --help                     Print help

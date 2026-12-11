@@ -1,0 +1,9 @@
+Print the 83-byte SQIsign public key hex (166 hex chars) for a wallet address index so cosigners can build a multisig vault
+
+Usage: scruple wallet pubkey [OPTIONS]
+
+Options:
+      --wallet <WALLET>          [default: ./wallet.json]
+      --index <INDEX>            HD address index (or 0-based position for legacy wallets) [default: 0]
+      --passphrase <PASSPHRASE>  Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+  -h, --help                     Print help

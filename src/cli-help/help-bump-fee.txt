@@ -1,0 +1,38 @@
+Bump the fee of a stuck unconfirmed transaction via Ownership-Proven FSS-RBF (preserves all recipient outputs)
+
+Usage: scruple bump-fee [OPTIONS] --txid <TXID> --fee-rate <FEE_RATE>
+
+Options:
+      --network <NETWORK>
+          Optional network preset for default RPC port (`testnet` -> 28332)
+
+          Possible values:
+          - mainnet: Production parameters (5-minute blocks, higher initial difficulty)
+          - testnet: Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic)
+          - devnet:  Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining)
+
+      --rpc <RPC>
+          
+
+      --data-dir <DATA_DIR>
+          Node data directory (reads <data-dir>/.cookie automatically)
+          
+          [default: ./data]
+
+      --cookie <COOKIE>
+          Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+
+      --wallet <WALLET>
+          [default: ./wallet.json]
+
+      --passphrase <PASSPHRASE>
+          Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+
+      --txid <TXID>
+          64-hex txid of the stuck unconfirmed transaction to bump
+
+      --fee-rate <FEE_RATE>
+          Target new fee rate in grains per serialized byte (must exceed original rate by >= 1 gr/B)
+
+  -h, --help
+          Print help (see a summary with '-h')
