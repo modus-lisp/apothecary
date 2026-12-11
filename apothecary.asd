@@ -13,6 +13,7 @@
                              (:file "superscalar")
                              (:file "dataset")
                              (:file "vm")
+                             (:file "jit-common")
                              (:file "jit-x86-64")
                              (:file "blake3")))))
 

@@ -20,31 +20,6 @@
 
 (in-package #:apothecary.randomx)
 
-;;; --- context block layout (foreign memory) --------------------------------
-
-(defconstant +ctx-sp+ 0)            ; scratchpad base
-(defconstant +ctx-ds+ 8)            ; dataset base
-(defconstant +ctx-ma+ 16)           ; u32
-(defconstant +ctx-mx+ 24)           ; u32
-(defconstant +ctx-spa0+ 32)         ; u32
-(defconstant +ctx-spa1+ 40)         ; u32
-(defconstant +ctx-mxcsr+ 48)        ; u32: the VM's MXCSR (rounding mode persists)
-(defconstant +ctx-mxcsr-saved+ 52)  ; u32: the caller's MXCSR
-(defconstant +ctx-tmp+ 56)          ; u32
-(defconstant +ctx-r+ 64)            ; 8 x u64
-(defconstant +ctx-fe+ 128)          ; xmm0-7 (16 doubles)
-(defconstant +ctx-a+ 256)           ; xmm8-11 (8 doubles)
-(defconstant +ctx-mmask+ 320)       ; xmm13
-(defconstant +ctx-emask+ 336)       ; xmm14
-(defconstant +ctx-fscal+ 352)       ; xmm15
-(defconstant +ctx-iterations+ 368)
-(defconstant +ctx-ds-offset+ 376)
-(defconstant +ctx-aes-state+ 384)   ; 64 bytes of AES generator state
-(defconstant +ctx-aes-out+ 448)     ; 64 bytes of AesHash1R output
-(defconstant +ctx-keys+ 512)        ; AES constants, see INSTALL-AES-CONSTANTS
-(defconstant +ctx-bytes+ 4096)
-(defconstant +mxcsr-default+ #x9FC0)
-
 (defun %mmap-exec (bytes)
   (let ((addr (sb-alien:alien-funcall
                (sb-alien:extern-alien "mmap" (function sb-sys:system-area-pointer
@@ -119,32 +94,7 @@ KEY is only used for the shared table; callers look up their own cache first."
                (make-template-from (lambda (,imm) (declare (ignorable ,imm)) (with-regs (asm ,@insts)))
                                    ,wide)))))
 
-(declaim (inline template-key))
-(defun template-key (op d s x m const)
-  "A fixnum naming an instruction shape: op 6 bits, d 5, s 5, x 6, m 3, const 1."
-  (logior op (ash d 6) (ash s 11) (ash x 16) (ash m 22) (if const (ash 1 25) 0)))
-
-(defun mask-code (mask)
-  (case mask (#.+l1-mask+ 1) (#.+l2-mask+ 2) (#.+l3-mask+ 3) (t 0)))
-
 ;;; --- per-instruction templates --------------------------------------------
-
-(declaim (inline instruction-key))
-(defun instruction-key (op d s mask x)
-  "Fixnum key of an instruction shape.  X is the shift / rotation count where
-that is part of the shape.  Unused operand fields are zeroed so they don't
-multiply the number of templates."
-  (declare (type fixnum op d s mask x))
-  (case op
-    (#.(op :cbranch) (template-key op d 0 (integer-length (ash mask -8)) 0 nil))
-    ((#.(op :iadd-rs)) (template-key op d s x 0 nil))
-    ((#.(op :iror-i) #.(op :irol-i)) (template-key op d 0 x 0 nil))
-    (#.(op :cfround) (template-key op 0 s x 0 nil))
-    ((#.(op :isub-i) #.(op :imul-i) #.(op :ineg-r) #.(op :ixor-i)
-      #.(op :fswap-r) #.(op :fscal-r) #.(op :fsqrt-r))
-     (template-key op d 0 0 0 nil))
-    (#.(op :nop) (template-key op 0 0 0 0 nil))
-    (t (template-key op d s 0 (mask-code mask) (= s +zero-reg+)))))
 
 (defun %instruction-template (key op d s mask aux)
   (macrolet ((mem-to (reg &body insts)
@@ -217,16 +167,6 @@ multiply the number of templates."
          (add (%r d) (sb-c::mask-signed-field 32 imm))
          (test (%r d) mask)))
       (#.(op :nop) (deftemplate-key key (imm))))))
-
-(declaim (inline instruction-immediate))
-(defun instruction-immediate (op s imm mask)
-  "The value patched into the instruction's template."
-  (declare (type fixnum op s mask) (type u64 imm))
-  (if (and (= s +zero-reg+)
-           (case op ((#.(op :iadd-m) #.(op :isub-m) #.(op :imul-m) #.(op :imulh-m)
-                      #.(op :ismulh-m) #.(op :ixor-m)) t)))
-      (logand imm mask)
-      imm))
 
 ;;; --- loop header / tail and fixed prologue/epilogue -----------------------
 
@@ -352,13 +292,6 @@ Allocation-free once the VM's template cache is warm."
     (%put-template code at (epilogue-template) 0)))
 
 ;;; --- AES-NI helpers ----------------------------------------------------------
-
-(defun %aes-words (cols)
-  "Column word lists (as in aes.lisp) -> 16 octets each."
-  (let ((o (octets (* 16 (length cols)))))
-    (loop for col in cols for c from 0
-          do (loop for w in col for k from 0 do (store32 o (+ (* 16 c) (* 4 k)) w)))
-    o))
 
 (defun install-aes-constants (ctx)
   ;; +0 gen1r keys (64), +64 hash1r initial state (64), +128 hash1r xkeys (32)
