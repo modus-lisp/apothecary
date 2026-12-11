@@ -4,7 +4,7 @@
 ;;;; A 128-bit column is four little-endian u32 words.  The 2 MiB scratchpad
 ;;;; is a vector of u64, so a column is two u64 words (lo, hi).
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 (deftype u32-table () '(simple-array u32 (2048)))
 

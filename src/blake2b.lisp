@@ -1,6 +1,6 @@
 ;;;; BLAKE2b (RFC 7693), unkeyed, any output length 1..64.
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 (declaim (type words +blake2b-iv+))
 (sb-ext:defglobal +blake2b-iv+

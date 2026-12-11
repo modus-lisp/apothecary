@@ -18,7 +18,7 @@
 ;;;; Native code touches only foreign memory, so the Lisp GC may run freely
 ;;;; while it executes.
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 ;;; --- context block layout (foreign memory) --------------------------------
 

@@ -1,6 +1,6 @@
-;;;; quarry — RandomX proof of work in Common Lisp.
+;;;; apothecary.randomx — RandomX proof of work in Common Lisp.
 
-(defpackage #:quarry
+(defpackage #:apothecary.randomx
   (:use #:cl)
   (:export
    ;; primitives

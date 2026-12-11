@@ -1,7 +1,7 @@
 ;;;; Argon2d memory fill (RFC 9106), as RandomX uses it: one lane, the
 ;;;; finalizer omitted, the filled memory itself is the output.
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 (defconstant +argon-memory+ 262144)          ; 1 KiB blocks = 256 MiB
 (defconstant +argon-iterations+ 3)
