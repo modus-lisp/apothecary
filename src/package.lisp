@@ -6,7 +6,7 @@
    ;; primitives
    #:blake2b #:hex #:unhex
    ;; RandomX
-   #:make-cache #:cache-key #:dataset-item
+   #:make-cache #:cache-key #:cache-free #:dataset-item
    #:make-dataset #:dataset-free
    #:make-vm #:vm-hash #:hash
    #:reciprocal))

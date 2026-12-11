@@ -310,15 +310,10 @@ mode (dataset items computed natively from CACHE) when DATASET is NIL."
           (sb-sys:sap-ref-64 ctx +ctx-rmode+) 0)
     (if dataset
         (setf (sb-sys:sap-ref-sap ctx +ctx-ds+) (dataset-sap dataset))
-        (let ((mem (cache-memory cache)))
-          ;; the cache memory must not move: copy it out of the heap once
-          (let ((m (%a64-mmap (* 8 (length mem)) 3)))
-            (sb-sys:with-pinned-objects (mem)
-              (dotimes (i (length mem)) (setf (sb-sys:sap-ref-64 m (* 8 i)) (aref mem i))))
-            (setf (sb-sys:sap-ref-sap ctx +ctx-item-mem+) m
-                  (sb-sys:sap-ref-sap ctx +ctx-item-fn+)
-                  (%a64-install (a64-superscalar-item-code (cache-programs cache) :preserve t))
-                  (sb-sys:sap-ref-64 ctx +ctx-light+) 1))))
+        (multiple-value-bind (mem item) (cache-light-native cache) ; dataset.lisp
+          (setf (sb-sys:sap-ref-sap ctx +ctx-item-mem+) mem
+                (sb-sys:sap-ref-sap ctx +ctx-item-fn+) item
+                (sb-sys:sap-ref-64 ctx +ctx-light+) 1)))
     (dotimes (k 2)
       (setf (sb-sys:sap-ref-64 ctx (+ +ctx-mmask+ (* 8 k))) #x00FFFFFFFFFFFFFF
             (sb-sys:sap-ref-64 ctx (+ +ctx-fscal+ (* 8 k))) #x80F0000000000000))
@@ -387,12 +382,10 @@ mode (dataset items computed natively from CACHE) when DATASET is NIL."
     (copy-seq (jit-hash-octets vm data (length data)))))
 
 (defun jit-vm-free (vm)
-  "Release a JIT-VM's native memory (context, scratchpad, code; not the light-mode
-item function or cache copy, which belong to the cache)."
-  (flet ((unmap (sap bytes)
-           (sb-alien:alien-funcall
-            (sb-alien:extern-alien "munmap" (function sb-alien:int sb-sys:system-area-pointer sb-alien:unsigned-long))
-            sap bytes)))
+  "Release a JIT-VM's native memory (context, scratchpad, code).  The light-mode
+cache copy and item function are the cache's, shared by its VMs: CACHE-FREE them
+after freeing the VMs."
+  (flet ((unmap (sap bytes) (%a64-munmap sap bytes)))
     (unmap (jit-vm-ctx vm) +ctx-bytes+)
     (unmap (jit-vm-sp-sap vm) 2097152)
     (unmap (jit-vm-code vm) 262144)

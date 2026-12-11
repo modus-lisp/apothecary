@@ -16,7 +16,8 @@
   key
   (memory nil :type (or null words))
   programs
-  item-fn)
+  item-fn
+  (native nil))   ; SBCL arm64: the a64-native state of jit-a64.lisp
 
 (defun dataset-item-lambda (programs)
   (let ((r (loop for i below 8 collect (intern (format nil "R~d" i))))
@@ -48,11 +49,34 @@
          (memory (argon2d-fill key))
          (gen (make-blake-gen key))
          (programs (loop repeat +cache-accesses+ collect (generate-superscalar gen))))
+    #+(and sbcl arm64)
+    (multiple-value-bind (native item-fn) (a64-make-native programs) ; jit-a64.lisp
+      (let ((cache (%make-cache :key key :memory memory :programs programs
+                                :item-fn item-fn :native native)))
+        ;; the closure holds NATIVE, not CACHE, so the cache can still be collected
+        (sb-ext:finalize cache (lambda () (a64-native-release native)) :dont-save t)
+        cache))
+    #-(and sbcl arm64)
     (%make-cache :key key :memory memory :programs programs
-                 :item-fn #+(and sbcl arm64) (a64-superscalar-item-fn programs) ; jit-a64.lisp
-                          #-(and sbcl arm64)
-                          (let ((*error-output* (make-broadcast-stream)))
+                 :item-fn (let ((*error-output* (make-broadcast-stream)))
                             (compile nil (dataset-item-lambda programs))))))
+
+#+(and sbcl arm64)
+(defun cache-light-native (cache)
+  "CACHE's shared light-mode native copy and preserving item function (SAPs)."
+  (unless (cache-native cache) (error "the cache has been freed"))
+  (a64-native-light (cache-native cache) (cache-memory cache) (cache-programs cache)))
+
+(defun cache-free (cache)
+  "Release CACHE's memory and native code; idempotent.  Free every VM built on
+CACHE (JIT-VM-FREE) first: they share its native state."
+  #+(and sbcl arm64)
+  (let ((native (cache-native cache)))
+    (when native
+      (a64-native-release native)
+      (setf (cache-native cache) nil)))
+  (setf (cache-memory cache) nil (cache-item-fn cache) nil)
+  nil)
 
 (defun dataset-item (cache item &optional (out (words 8)) (off 0))
   "Compute Dataset item number ITEM into OUT[OFF..OFF+8)."

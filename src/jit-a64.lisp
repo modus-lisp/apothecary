@@ -77,25 +77,91 @@ save and restore x4-x15 (the VM program calls it with its own registers live)."
 #+sbcl
 (progn
 
+(defun %a64-mmap-or-die (bytes prot)
+  (let ((addr (sb-alien:alien-funcall
+               (sb-alien:extern-alien "mmap" (function sb-sys:system-area-pointer
+                                                       sb-sys:system-area-pointer sb-alien:unsigned-long
+                                                       sb-alien:int sb-alien:int sb-alien:int sb-alien:long))
+               (sb-sys:int-sap 0) bytes prot #x22 -1 0)))
+    (when (= (sb-sys:sap-int addr) (ldb (byte 64 0) -1))
+      (error "mmap of ~d bytes failed" bytes))
+    addr))
+
+(defun %a64-munmap (sap bytes)
+  (sb-alien:alien-funcall
+   (sb-alien:extern-alien "munmap" (function sb-alien:int sb-sys:system-area-pointer sb-alien:unsigned-long))
+   sap bytes))
+
 (defun %a64-install (octets)
-  "Copy OCTETS into fresh executable memory, flush the I-cache, return its SAP."
+  "Copy OCTETS into fresh executable memory, flush the I-cache; return its SAP and
+the mapping's size in bytes."
   (let* ((n (length octets))
          (bytes (* 4096 (ceiling n 4096)))
-         (addr (sb-alien:alien-funcall
-                (sb-alien:extern-alien "mmap" (function sb-sys:system-area-pointer
-                                                        sb-sys:system-area-pointer sb-alien:unsigned-long
-                                                        sb-alien:int sb-alien:int sb-alien:int sb-alien:long))
-                (sb-sys:int-sap 0) bytes 7 #x22 -1 0)))
-    (when (= (sb-sys:sap-int addr) (ldb (byte 64 0) -1))
-      (error "mmap(PROT_EXEC) of ~d bytes failed" bytes))
+         (addr (%a64-mmap-or-die bytes 7)))
     (dotimes (i n) (setf (sb-sys:sap-ref-8 addr i) (aref octets i)))
     (sb-alien:alien-funcall
      (sb-alien:extern-alien "os_flush_icache" (function sb-alien:void sb-alien:unsigned-long sb-alien:unsigned-long))
      (sb-sys:sap-int addr) n)
-    addr))
+    (values addr bytes)))
+
+;;; A cache's native state: the plain item function (the cache's ITEM-FN) made in
+;;; MAKE-CACHE, and, made on first use by a light VM and shared by all of them, an
+;;; off-heap copy of the cache memory plus a register-preserving item function the
+;;; VM's code calls.  Released by CACHE-FREE or, failing that, a finalizer.
+
+(defstruct (a64-native (:constructor %make-a64-native))
+  (plain nil) (plain-bytes 0)
+  (mem nil) (mem-bytes 0)
+  (item nil) (item-bytes 0)
+  (released nil))
+
+(defvar *a64-native-lock* (sb-thread:make-mutex :name "a64 cache native state"))
+
+(defun a64-make-native (programs)
+  "Install the plain item code for PROGRAMS; return the native state and an ITEM-FN
+(mem item out off) -> out that runs it."
+  (multiple-value-bind (code bytes) (%a64-install (a64-superscalar-item-code programs))
+    (values (%make-a64-native :plain code :plain-bytes bytes)
+            (lambda (mem item out off)
+              (declare (type words mem out) (type fixnum item off) (optimize speed (safety 0)))
+              (sb-sys:with-pinned-objects (mem out)
+                (sb-alien:alien-funcall
+                 (sb-alien:sap-alien code (function sb-alien:void sb-sys:system-area-pointer
+                                                    sb-alien:unsigned-long sb-sys:system-area-pointer))
+                 (sb-sys:vector-sap mem) item (sb-sys:sap+ (sb-sys:vector-sap out) (* 8 off))))
+              out))))
+
+(defun a64-native-light (native memory programs)
+  "The light-mode cache copy and preserving item function of NATIVE (made from
+MEMORY and PROGRAMS on first call, under a lock); returns both SAPs."
+  (sb-thread:with-mutex (*a64-native-lock*)
+    (when (a64-native-released native)
+      (error "the cache has been freed"))
+    (unless (a64-native-mem native)
+      (let* ((bytes (* 8 (length memory)))
+             (m (%a64-mmap-or-die bytes 3)))
+        (sb-sys:with-pinned-objects (memory)
+          (dotimes (i (length memory)) (setf (sb-sys:sap-ref-64 m (* 8 i)) (aref memory i))))
+        (multiple-value-bind (code cbytes)
+            (%a64-install (a64-superscalar-item-code programs :preserve t))
+          (setf (a64-native-item native) code (a64-native-item-bytes native) cbytes
+                (a64-native-mem-bytes native) bytes (a64-native-mem native) m))))
+    (values (a64-native-mem native) (a64-native-item native))))
+
+(defun a64-native-release (native)
+  "Unmap everything NATIVE holds; idempotent.  VMs using it must be freed first."
+  (sb-thread:with-mutex (*a64-native-lock*)
+    (unless (a64-native-released native)
+      (setf (a64-native-released native) t)
+      (loop for (sap bytes) in (list (list (a64-native-plain native) (a64-native-plain-bytes native))
+                                     (list (a64-native-mem native) (a64-native-mem-bytes native))
+                                     (list (a64-native-item native) (a64-native-item-bytes native)))
+            when sap do (%a64-munmap sap bytes))
+      (setf (a64-native-plain native) nil (a64-native-mem native) nil (a64-native-item native) nil)))
+  nil)
 
 (defun a64-superscalar-item-fn (programs &rest keys)
-  "A function (mem item out off) -> out, as the cache's ITEM-FN, running native code."
+  "A function (mem item out off) -> out running native code (never freed; for tools)."
   (let ((code (%a64-install (apply #'a64-superscalar-item-code programs keys))))
     (lambda (mem item out off)
       (declare (type words mem out) (type fixnum item off) (optimize speed (safety 0)))
@@ -105,5 +171,4 @@ save and restore x4-x15 (the VM program calls it with its own registers live)."
                                             sb-alien:unsigned-long sb-sys:system-area-pointer))
          (sb-sys:vector-sap mem) item (sb-sys:sap+ (sb-sys:vector-sap out) (* 8 off))))
       out)))
-
 )
