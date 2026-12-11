@@ -49,7 +49,9 @@
          (gen (make-blake-gen key))
          (programs (loop repeat +cache-accesses+ collect (generate-superscalar gen))))
     (%make-cache :key key :memory memory :programs programs
-                 :item-fn (let ((*error-output* (make-broadcast-stream)))
+                 :item-fn #+(and sbcl arm64) (a64-superscalar-item-fn programs) ; jit-a64.lisp
+                          #-(and sbcl arm64)
+                          (let ((*error-output* (make-broadcast-stream)))
                             (compile nil (dataset-item-lambda programs))))))
 
 (defun dataset-item (cache item &optional (out (words 8)) (off 0))

@@ -7,12 +7,21 @@
 
 (in-package #:apothecary.randomx)
 
-(defstruct (a64-buf (:constructor make-a64-buf (&optional (size 65536))))
+(defstruct (a64-buf (:constructor make-a64-buf (&optional (size 65536) (pool-size 8192))))
   (words (make-array size :element-type '(unsigned-byte 32)) :type (simple-array (unsigned-byte 32) (*)))
   (n 0 :type fixnum)
-  (pool nil)                 ; constants, newest first: (value . index-in-pool)
+  ;; the literal pool, allocation-free: constant i is POOL[i]; LDR literal j at word
+  ;; FIX-AT[j] loads constant FIX-INDEX[j]
+  (pool (make-array pool-size :element-type '(unsigned-byte 64)) :type (simple-array (unsigned-byte 64) (*)))
   (pool-n 0 :type fixnum)
-  (pool-fixups nil))         ; (word-index . pool-index): LDR literals to patch
+  (fix-at (make-array pool-size :element-type 'fixnum) :type (simple-array fixnum (*)))
+  (fix-index (make-array pool-size :element-type 'fixnum) :type (simple-array fixnum (*)))
+  (fix-n 0 :type fixnum))
+
+(defun a64-reset (b)
+  "Empty B for reuse."
+  (setf (a64-buf-n b) 0 (a64-buf-pool-n b) 0 (a64-buf-fix-n b) 0)
+  b)
 
 (declaim (inline a64-emit))
 (defun a64-emit (b w)
@@ -22,9 +31,11 @@
   b)
 
 (defmacro define-a64 (name args &body body)
-  `(defun ,name (b ,@args)
+  `(progn
+     (declaim (inline ,name))
+     (defun ,name (b ,@args)
      (declare (type a64-buf b) (type fixnum ,@args))
-     (a64-emit b (ldb (byte 32 0) (progn ,@body)))))
+       (a64-emit b (ldb (byte 32 0) (progn ,@body))))))
 
 ;;; data processing (64-bit)
 (define-a64 a64-add (d n m) (logior #x8B000000 (ash m 16) (ash n 5) d))
@@ -56,38 +67,48 @@
 (defun a64-ret (b) (a64-emit b #xD65F03C0))
 
 (defun a64-ldr-const (b tt value)
-  "Xt := VALUE (a u64) by an LDR from the literal pool."
-  (declare (type a64-buf b) (type fixnum tt))
+  "Xt := VALUE (a u64) by an LDR from the literal pool.  A value already pooled
+by one of the last few constants is shared."
+  (declare (type a64-buf b) (type fixnum tt) (optimize speed))
   (let* ((value (ldb (byte 64 0) value))
-         (e (assoc value (a64-buf-pool b))))
-    (unless e
-      (setf e (cons value (a64-buf-pool-n b)))
-      (push e (a64-buf-pool b))
-      (incf (a64-buf-pool-n b)))
-    (push (cons (a64-buf-n b) (cdr e)) (a64-buf-pool-fixups b))
+         (pool (a64-buf-pool b)) (pn (a64-buf-pool-n b))
+         (i (or (loop for k of-type fixnum from (1- pn) downto (max 0 (- pn 8))
+                      when (= (aref pool k) value) return k)
+                (progn (setf (aref pool pn) value (a64-buf-pool-n b) (1+ pn)) pn)))
+         (fn (a64-buf-fix-n b)))
+    (declare (type u64 value) (type fixnum pn i fn))
+    (setf (aref (a64-buf-fix-at b) fn) (a64-buf-n b)
+          (aref (a64-buf-fix-index b) fn) i
+          (a64-buf-fix-n b) (1+ fn))
     (a64-emit b (logior #x58000000 tt))))
 
-(defun a64-finish (b)
-  "Lay the literal pool after the code (8-aligned), patch the LDR literals, and
-return the code as octets."
-  (declare (type a64-buf b))
+(defun a64-lay-pool (b)
+  "Append the literal pool (8-aligned) and patch the LDR literals.  Returns B."
+  (declare (type a64-buf b) (optimize speed))
   (when (oddp (a64-buf-n b)) (a64-emit b #xD503201F))           ; NOP to align
-  (let* ((code-n (a64-buf-n b))
-         (pool-at code-n)
-         (words (a64-buf-words b)))
-    (dolist (e (a64-buf-pool b))
-      (let ((at (+ pool-at (* 2 (cdr e)))))
-        (setf (aref words at) (ldb (byte 32 0) (car e))
-              (aref words (1+ at)) (ldb (byte 32 32) (car e)))))
-    (setf (a64-buf-n b) (+ code-n (* 2 (a64-buf-pool-n b))))
-    (dolist (f (a64-buf-pool-fixups b))
-      (let* ((at (car f)) (target (+ pool-at (* 2 (cdr f)))) (delta (- target at)))
-        (assert (< (abs delta) (ash 1 18)))
+  (let ((pool-at (a64-buf-n b)) (words (a64-buf-words b)) (pool (a64-buf-pool b)))
+    (declare (type fixnum pool-at))
+    (dotimes (i (a64-buf-pool-n b))
+      (let ((at (+ pool-at (* 2 i))) (v (aref pool i)))
+        (setf (aref words at) (ldb (byte 32 0) v)
+              (aref words (1+ at)) (ldb (byte 32 32) v))))
+    (setf (a64-buf-n b) (+ pool-at (* 2 (a64-buf-pool-n b))))
+    (dotimes (j (a64-buf-fix-n b))
+      (let* ((at (aref (a64-buf-fix-at b) j))
+             (delta (- (+ pool-at (* 2 (aref (a64-buf-fix-index b) j))) at)))
+        (declare (type fixnum at delta))
         (setf (aref words at) (logior (aref words at) (ash (ldb (byte 19 0) delta) 5)))))
-    (let ((o (make-array (* 4 (a64-buf-n b)) :element-type '(unsigned-byte 8))))
-      (dotimes (i (a64-buf-n b) o)
-        (let ((w (aref words i)))
-          (dotimes (k 4) (setf (aref o (+ (* 4 i) k)) (ldb (byte 8 (* 8 k)) w))))))))
+    b))
+
+(defun a64-finish (b)
+  "Lay the literal pool and return the code as octets."
+  (declare (type a64-buf b))
+  (a64-lay-pool b)
+  (let ((o (make-array (* 4 (a64-buf-n b)) :element-type '(unsigned-byte 8)))
+        (words (a64-buf-words b)))
+    (dotimes (i (a64-buf-n b) o)
+      (let ((w (aref words i)))
+        (dotimes (k 4) (setf (aref o (+ (* 4 i) k)) (ldb (byte 8 (* 8 k)) w)))))))
 
 ;;; --- more encoders: the VM program JIT ----------------------------------------
 

@@ -26,12 +26,17 @@
 (defconstant +ctx-fpcr-saved+ 1152)     ; the caller's FPCR
 (defconstant +ctx-rmode+ 1160)          ; the VM's RandomX rounding mode, across programs
 
+(defvar *a64-dataset-prefetch* +prfm-pldl2strm+
+  "PRFM op for the next iteration's Dataset line, or NIL.")
+
 (defconstant +a64-r0+ 4)
 (declaim (inline %ar %av))
 (defun %ar (i) (+ +a64-r0+ i))           ; VM integer register -> x4..x11
 (defun %av (fl) (+ 16 (ash fl -1)))      ; vm-fl index (0,2,..22) -> v16..v27
 
+(declaim (inline %a64-mem-address %a64-load-mem %a64-load-mem-f))
 (defun %a64-mem-address (b s imm mask)
+  (declare (type a64-buf b) (type fixnum s mask) (type u64 imm) (optimize speed (safety 0)))
   "x16 := (r[s] + imm) & mask, or imm & mask for the zero register."
   (if (= s +zero-reg+)
       (a64-mov-w-imm b 16 (logand imm mask))
@@ -52,6 +57,8 @@
   (a64-scvtf-2d b 31 31))
 
 (defun a64-emit-instruction (b op d s imm mask aux starts)
+  (declare (type a64-buf b) (type fixnum op d s mask aux) (type u64 imm)
+           (type (simple-array fixnum (*)) starts) (optimize speed (safety 0)))
   (let ((rd (%ar d)) (rs (if (< s 8) (%ar s) 31)))
     (macrolet ((imm64 (reg) `(a64-ldr-const b ,reg imm)))
       (case op
@@ -104,11 +111,11 @@
         (#.(op :nop))
         (t (error "a64: op ~a" op))))))
 
-(defun a64-program-code (vm b light)
+(defun a64-program-code (vm b light &optional (starts (make-array (1+ +program-size+) :element-type 'fixnum)))
   "Emit VM's decoded program, with the loop, prologue and epilogue, into the a64-buf B."
+  (declare (type a64-buf b) (type (simple-array fixnum (*)) starts) (optimize speed (safety 0)))
   (let ((ops (vm-op vm)) (dsts (vm-dst vm)) (srcs (vm-src vm)) (imms (vm-imm vm))
-        (masks (vm-mask vm)) (auxs (vm-aux vm)) (rr (vm-read-regs vm))
-        (starts (make-array (1+ +program-size+) :element-type 'fixnum)))
+        (masks (vm-mask vm)) (auxs (vm-aux vm)) (rr (vm-read-regs vm)))
     ;; --- prologue: save x19-x23, x29, x30
     (a64-stp-pre b 29 30 31 -64)
     (a64-stp b 19 20 31 16)
@@ -183,7 +190,7 @@
           (progn
             (a64-add b 19 2 22)
             (a64-add b 20 19 13)
-            (a64-prfm b +prfm-pldl2strm+ 20 0)
+            (when *a64-dataset-prefetch* (a64-prfm b *a64-dataset-prefetch* 20 0))
             (a64-add b 19 19 12)))
       (loop for i from 0 below 8 by 2
             do (a64-ldp b 16 17 19 (* 8 i))
@@ -258,12 +265,14 @@
 (progn
 
 (defun %a64-words-into (sap b)
-  "Lay B's code and literal pool at SAP and flush the I-cache."
-  (let ((octets (a64-finish b)))
-    (dotimes (i (length octets)) (setf (sb-sys:sap-ref-8 sap i) (aref octets i)))
+  "Lay B's code and literal pool at SAP and flush the I-cache.  Allocation-free."
+  (declare (type sb-sys:system-area-pointer sap) (type a64-buf b) (optimize speed))
+  (a64-lay-pool b)
+  (let ((words (a64-buf-words b)) (n (a64-buf-n b)))
+    (dotimes (i n) (setf (sb-sys:sap-ref-32 sap (* 4 i)) (aref words i)))
     (sb-alien:alien-funcall
      (sb-alien:extern-alien "os_flush_icache" (function sb-alien:void sb-alien:unsigned-long sb-alien:unsigned-long))
-     (sb-sys:sap-int sap) (length octets))
+     (sb-sys:sap-int sap) (* 4 n))
     sap))
 
 (defun %a64-mmap (bytes prot)
@@ -281,8 +290,10 @@
   (code (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)       ; the program
   (aes (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)        ; fill at 0, hash at 2048
   (light nil)
+  (buf (make-a64-buf 16384 1024) :type a64-buf)
+  (starts (make-array (1+ +program-size+) :element-type 'fixnum) :type (simple-array fixnum (*)))
   (h (words 8) :type words)
-  (buf (octets 128) :type octets)
+  (bbuf (octets 128) :type octets)
   (out (octets 32) :type octets))
 
 (defun make-jit-vm (cache dataset)
@@ -330,7 +341,8 @@ mode (dataset items computed natively from CACHE) when DATASET is NIL."
           (sb-sys:sap-ref-64 ctx +ctx-ds-offset+) (vm-dataset-offset vm))
     (dotimes (i 8)
       (setf (sb-sys:sap-ref-64 ctx (+ +ctx-a+ (* 8 i))) (d->u64 (aref fl (+ 16 i)))))
-    (%a64-words-into (jit-vm-code vm) (a64-program-code vm (make-a64-buf 16384) (jit-vm-light vm)))
+    (%a64-words-into (jit-vm-code vm) (a64-program-code vm (a64-reset (jit-vm-buf vm)) (jit-vm-light vm)
+                                                        (jit-vm-starts vm)))
     (sb-alien:alien-funcall
      (sb-alien:sap-alien (jit-vm-code vm) (function sb-alien:void sb-sys:system-area-pointer)) ctx)
     (let ((r (vm-r vm)))
@@ -347,7 +359,7 @@ mode (dataset items computed natively from CACHE) when DATASET is NIL."
 (defun jit-hash-octets (vm data len)
   "RandomX hash of DATA[0,LEN) on a JIT-VM; the 32-octet result is (jit-vm-out vm)."
   (declare (type octets data) (type fixnum len))
-  (let ((ctx (jit-vm-ctx vm)) (temp (vm-temp vm)) (h (jit-vm-h vm)) (buf (jit-vm-buf vm))
+  (let ((ctx (jit-vm-ctx vm)) (temp (vm-temp vm)) (h (jit-vm-h vm)) (buf (jit-vm-bbuf vm))
         (aes (jit-vm-aes vm)))
     (blake2b-words 64 data 0 len h buf)
     (replace temp h)
