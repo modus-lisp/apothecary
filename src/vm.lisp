@@ -1,7 +1,7 @@
 ;;;; The RandomX virtual machine: program decoding and a reference
 ;;;; interpreter, plus the hash driver (RandomX spec chapter 2).
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 (defconstant +program-size+ 256)
 (defconstant +program-iterations+ 2048)

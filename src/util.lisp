@@ -1,7 +1,7 @@
 ;;;; Word-level helpers. Everything RandomX does is modulo 2^64 on
 ;;;; little-endian words; these macros keep that arithmetic unboxed in SBCL.
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 (deftype u8 () '(unsigned-byte 8))
 (deftype u32 () '(unsigned-byte 32))

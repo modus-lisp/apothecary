@@ -1,4 +1,4 @@
-;;;; Solo miner for Scruple (XSL) on top of quarry's native RandomX.
+;;;; Solo miner for Scruple (XSL) on top of apothecary's native RandomX.
 ;;;;
 ;;;; Talks to a local Scruple node over its JSON-RPC (cookie auth), the same
 ;;;; get_block_template / submit_block interface as `scruple mine`.
@@ -6,14 +6,14 @@
 ;;;; nonce = little-endian u64 at header offset 77, success when the hash read
 ;;;; big-endian is <= the compact target.
 
-(defpackage #:quarry.scruple
-  (:use #:cl #:quarry)
-  (:import-from #:quarry
+(defpackage #:apothecary.miner
+  (:use #:cl #:apothecary.randomx)
+  (:import-from #:apothecary.randomx
                 #:octets #:words #:u64 #:store64 #:load64 #:to-octets
                 #:make-jit-vm #:jit-vm-free #:jit-hash-octets #:make-cache #:make-dataset #:dataset-free)
   (:export #:mine #:verify-chain #:*rpc-port* #:*data-dir*))
 
-(in-package #:quarry.scruple)
+(in-package #:apothecary.miner)
 
 (defparameter *rpc-host* #(127 0 0 1))
 (defparameter *rpc-port* 18332)
@@ -124,18 +124,18 @@
 ;;; --- verification against the live chain ------------------------------------
 
 (defun verify-chain (heights &key (seed nil))
-  "Check that real blocks' headers hash under their own target with quarry
+  "Check that real blocks' headers hash under their own target with apothecary
 (light mode, so no 2 GiB dataset is needed).  Uses the current template seed
 unless SEED is given, which is right while all HEIGHTS share an epoch."
   (let* ((seed (or seed (error "verify-chain needs :seed")))
          (cache (make-cache seed))
-         (vm (quarry::make-vm cache)))
+         (vm (apothecary.randomx::make-vm cache)))
     (loop for h in heights
           collect (let* ((r (rpc "get_block" (format nil "{\"height\":~d}" h)))
                          (raw (unhex (json-field r "raw_hex")))
                          (header (subseq raw 0 +header-bytes+))
                          (bits (parse-integer (json-field r "target_bits") :start 2 :radix 16))
-                         (hash (quarry::vm-hash vm header)))
+                         (hash (apothecary.randomx::vm-hash vm header)))
                     (list h (meets-target-p hash (target-words (bits->target bits))) (hex hash))))))
 
 ;;; --- the miner ---------------------------------------------------------------
@@ -150,7 +150,7 @@ unless SEED is given, which is right while all HEIGHTS share an epoch."
   (assert address () "need a payout address")
   (let* ((job (fetch-job address 0))
          (seed nil) (cache nil) (dataset nil)
-         (lock (sb-thread:make-mutex :name "quarry solutions"))
+         (lock (sb-thread:make-mutex :name "apothecary solutions"))
          (solutions '())
          (counts (make-array threads :element-type 'fixnum :initial-element 0))
          (generation 0)                 ; bumped to stop workers (new dataset)
@@ -186,7 +186,7 @@ unless SEED is given, which is right while all HEIGHTS share an epoch."
                                              (incf (aref counts k))
                                              (setf nonce (ldb (byte 64 0) (1+ nonce))))
                                     (jit-vm-free vm)))
-                                :name (format nil "quarry miner ~d" k)))))))
+                                :name (format nil "apothecary miner ~d" k)))))))
              (stop-workers ()
                (incf generation)
                (mapc #'sb-thread:join-thread workers)
@@ -203,7 +203,7 @@ unless SEED is given, which is right while all HEIGHTS share an epoch."
                    (log* "dataset ready in ~,1fs" (/ (- (get-internal-real-time) t0)
                                                      internal-time-units-per-second)))
                  (start-workers))))
-      (log* "quarry miner: ~d threads, payout ~a" threads address)
+      (log* "apothecary miner: ~d threads, payout ~a" threads address)
       (ensure-seed (job-seed job))
       (let ((last-refresh (get-universal-time))
             (last-stats (get-internal-real-time))

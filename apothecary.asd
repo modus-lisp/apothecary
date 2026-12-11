@@ -1,5 +1,5 @@
-(defsystem "quarry"
-  :description "RandomX proof of work in Common Lisp"
+(defsystem "apothecary"
+  :description "Scruple (XSL) in Common Lisp: RandomX proof of work and BLAKE3 consensus hashing"
   :license "MIT"
   :depends-on ("sb-rotate-byte")
   :serial t
@@ -15,7 +15,8 @@
                              (:file "vm")
                              (:file "jit-x86-64")))))
 
-(defsystem "quarry/scruple"
-  :description "Solo miner for Scruple (XSL) using quarry's native RandomX"
-  :depends-on ("quarry" "sb-bsd-sockets")
-  :components ((:file "scruple/miner")))
+(defsystem "apothecary/miner"
+  :description "Solo miner for Scruple (XSL) using apothecary's native RandomX"
+  :license "MIT"
+  :depends-on ("apothecary" "sb-bsd-sockets")
+  :components ((:file "miner/miner")))

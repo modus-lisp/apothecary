@@ -3,8 +3,8 @@
 (require :asdf)
 (push (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*))
       asdf:*central-registry*)
-(asdf:load-system "quarry/scruple" :verbose nil)
-(in-package :quarry.scruple)
+(asdf:load-system "apothecary/miner" :verbose nil)
+(in-package :apothecary.miner)
 
 (destructuring-bind (&optional address threads data-dir port) (rest sb-ext:*posix-argv*)
   (unless address

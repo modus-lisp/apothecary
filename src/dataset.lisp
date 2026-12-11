@@ -4,7 +4,7 @@
 ;;;; given to the native compiler once per key: dataset items then run as
 ;;;; straight-line machine code on unboxed registers.
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 (defconstant +cache-accesses+ 8)
 (defconstant +cache-line-mask+ (1- (floor (* +argon-memory+ 1024) 64)))
@@ -104,7 +104,7 @@
                            when (< start end)
                              collect (let ((s start) (e end))
                                        (sb-thread:make-thread (lambda () (fill-range s e))
-                                                              :name "quarry dataset")))))
+                                                              :name "apothecary dataset")))))
         (mapc #'sb-thread:join-thread workers)))
     (%make-dataset :sap sap :bytes bytes :huge huge)))
 

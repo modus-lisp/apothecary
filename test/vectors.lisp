@@ -4,8 +4,8 @@
 (require :asdf)
 (push (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*))
       asdf:*central-registry*)
-(asdf:load-system "quarry" :verbose nil)
-(in-package :quarry)
+(asdf:load-system "apothecary" :verbose nil)
+(in-package :apothecary.randomx)
 
 (defvar *fails* 0)
 (defmacro check (name form)

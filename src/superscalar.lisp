@@ -1,7 +1,7 @@
 ;;;; SuperscalarHash: program generator (a port of RandomX's superscalar.cpp
 ;;;; CPU simulation, which must be reproduced exactly) and executors.
 
-(in-package #:quarry)
+(in-package #:apothecary.randomx)
 
 ;;; --- BlakeGenerator -------------------------------------------------------
 
