@@ -1,0 +1,7 @@
+exit 0
+Wallet: @W@ (type=HD, encrypted=false, keys=0, pending_outgoing_utxos=2)
+  (no addresses)
+Recent local transactions:
+  efefefefefefefef..  Sent  ℈0.00000001 XSL  fee=℈0.00000341  [replaced:1212121212121212121212121212121212121212121212121212121212121212]
+  cdcdcdcdcdcdcdcd..  Received  ℈1.50000000 XSL  fee=℈0.00002000  [confirmed]
+--- stderr

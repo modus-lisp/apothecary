@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: corrupt wallet key[0]: addr_hash_hex does not match pubkey_hex

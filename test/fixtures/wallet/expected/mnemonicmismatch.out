@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: corrupt wallet: mnemonic_entropy_hex does not match master_seed_hex

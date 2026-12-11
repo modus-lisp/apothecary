@@ -1,4 +1,4 @@
-;;;; apothecary's `scruple` command line: node, genesis, info, mine (see src/client.lisp).
+;;;; apothecary's `scruple` command line (see src/client.lisp).
 ;;;;
 ;;;;   sbcl --dynamic-space-size 4096 --script bin/scruple.lisp <command> [flags]
 ;;;;
@@ -9,7 +9,12 @@
 (require :asdf)
 (let ((here (directory-namestring (or *load-truename* *default-pathname-defaults*))))
   (push (merge-pathnames "../" here) asdf:*central-registry*)
-  (push (merge-pathnames "../../natrium/" here) asdf:*central-registry*))
+  ;; natrium is a sibling checkout; $APOTHECARY_NATRIUM points at another one
+  (push (let ((env (sb-ext:posix-getenv "APOTHECARY_NATRIUM")))
+          (if (and env (plusp (length env)))
+              (pathname (if (char= (char env (1- (length env))) #\/) env (concatenate 'string env "/")))
+              (merge-pathnames "../../natrium/" here)))
+        asdf:*central-registry*))
 (let ((*error-output* (make-broadcast-stream))) (asdf:load-system "apothecary"))
 
 (apothecary.client:main (rest sb-ext:*posix-argv*))

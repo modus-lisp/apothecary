@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: corrupt wallet key[0] secret key: wallet error: bad secret key hex: Odd number of digits

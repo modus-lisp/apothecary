@@ -26,6 +26,8 @@
                              (:file "store")
                              (:file "p2p")
                              (:file "rpc")
+                             (:file "bip39")
+                             (:file "wallet")
                              (:file "client")))))
 
 (defsystem "apothecary/miner"

@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: unencrypted wallet envelope missing payload

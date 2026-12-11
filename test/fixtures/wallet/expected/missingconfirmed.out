@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet JSON error: missing field `confirmed` at line 28 column 7

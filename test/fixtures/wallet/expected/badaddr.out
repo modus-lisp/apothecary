@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: corrupt wallet key[0]: address "xsl1:00" does not match derived address "xsl1:c854a924d6d995f3f19e05803b9d2dc9b1566d93449d52403396c8ae34259900"

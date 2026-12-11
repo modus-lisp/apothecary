@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet JSON error: invalid value: integer `-1`, expected u32 at line 7 column 20

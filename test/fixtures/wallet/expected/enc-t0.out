@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: decryption failed (wrong passphrase or corrupted wallet file)

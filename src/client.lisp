@@ -10,6 +10,7 @@
 
 (defpackage #:apothecary.client
   (:use #:cl #:apothecary.consensus #:apothecary.chain #:apothecary.store #:apothecary.p2p)
+  (:local-nicknames (#:w #:apothecary.wallet))
   (:export #:main #:call-rpc #:json-pretty))
 
 (in-package #:apothecary.client)
@@ -30,7 +31,7 @@
   (error 'cli-error :text (apply #'format nil fmt args) :code 2))
 
 (defun warn* (fmt &rest args)
-  (format *error-output* "~&~?~%" fmt args)
+  (format *error-output* "~?~%" fmt args)
   (finish-output *error-output*))
 
 ;;; --- argument parsing (clap-shaped) ---------------------------------------------
@@ -517,6 +518,392 @@ error-text) with the reference's texts."
                                                             "full_mem" (apothecary.rpc::jbool full-mem))
                             token :timeout nil)))))))))
 
+;;; --- wallet plumbing (main.rs helpers) ------------------------------------------------
+
+(defparameter +symbol+ (string (code-char #x2108)) "℈")
+(defparameter +ticker+ "XSL")
+(defconstant +grains-per-scruple+ 100000000)
+(defconstant +max-addr-hash-filter+ 1000)
+(defconstant +u32-max+ #xFFFFFFFF)
+(defparameter +passphrase-env+ "SCRUPLE_PASSPHRASE")
+
+(defun format-scruples (grains)
+  (multiple-value-bind (q r) (floor grains +grains-per-scruple+) (format nil "~d.~8,'0d" q r)))
+
+(defmacro with-wallet-errors (&body body)
+  "map_err(|e| e.to_string())?: a WalletError fails the command with its text."
+  `(handler-case (progn ,@body)
+     (w:wallet-error (e) (fail "~a" (w:wallet-error-text e)))))
+
+(defun path-exists-p (path)
+  "Path::exists (follows symlinks)."
+  (handler-case (progn (sb-posix:stat path) t) (sb-posix:syscall-error () nil)))
+
+(defun isatty-stdin-p ()
+  (= 1 (sb-alien:alien-funcall (sb-alien:extern-alien "isatty" (function sb-alien:int sb-alien:int)) 0)))
+
+(defun set-tty-echo (on)
+  (handler-case
+      (zerop (sb-ext:process-exit-code
+              (sb-ext:run-program "stty" (list (if on "echo" "-echo")) :search t :input t :output nil :error nil)))
+    (error () nil)))
+
+(defun read-secret-line (prompt)
+  "read_secret_line: prompt on stderr, read one line from stdin with echo off on a TTY."
+  (let* ((tty (isatty-stdin-p))
+         (echo-off nil))
+    (format *error-output* "~a" prompt) (finish-output *error-output*)
+    (setf echo-off (and tty (set-tty-echo nil)))
+    (when (and tty (not echo-off))
+      (format *error-output* "(warning: input will be visible) ") (finish-output *error-output*))
+    (let ((line (handler-case (read-line *standard-input* nil)
+                  (error (e) (when echo-off (set-tty-echo t))
+                    (fail "failed to read from stdin: ~a" e)))))
+      (when echo-off (set-tty-echo t) (terpri *error-output*) (finish-output *error-output*))
+      (unless line (fail "no input received on stdin"))
+      (string-right-trim '(#\Return #\Newline) line))))
+
+(defun explicit-passphrase (arg)
+  "--passphrase, else a non-empty $SCRUPLE_PASSPHRASE; never prompts."
+  (or arg (let ((env (sb-posix:getenv +passphrase-env+))) (and env (plusp (length env)) env))))
+
+(defun new-wallet-passphrase (arg encrypt)
+  (let ((p (explicit-passphrase arg)))
+    (cond (p (when (zerop (length p)) (fail "passphrase cannot be empty")) p)
+          ((not encrypt) nil)
+          (t (let ((first (read-secret-line "New wallet passphrase: ")))
+               (when (zerop (length first)) (fail "passphrase cannot be empty"))
+               (unless (string= first (read-secret-line "Confirm passphrase: "))
+                 (fail "passphrases do not match"))
+               first)))))
+
+(defun load-existing-wallet (path passphrase-arg)
+  "load_existing_wallet: (values wallet encrypted-p passphrase-for-saving)."
+  (unless (path-exists-p path)
+    (fail "wallet file ~a does not exist (create one with `scruple wallet new --wallet ~a`)" path path))
+  (with-wallet-errors
+    (let* ((encrypted (w:encrypted-file-p path))
+           (pass (or (explicit-passphrase passphrase-arg)
+                     (and encrypted (read-secret-line (format nil "Passphrase for ~a: " path))))))
+      (values (w:load-wallet path pass) encrypted pass))))
+
+(defun acquire-lock (path)
+  (with-wallet-errors (w:acquire-wallet-lock path)))
+
+(defmacro with-lock ((path) &body body)
+  (let ((l (gensym "LOCK")))
+    `(let ((,l (acquire-lock ,path)))
+       (unwind-protect (progn ,@body) (w:release-wallet-lock ,l)))))
+
+(defun save-wallet! (wallet path pass)
+  (with-wallet-errors (w:save-with-passphrase wallet path pass)))
+
+(defun print-mnemonic-backup (mnemonic)
+  (let ((rule (make-string 72 :initial-element #\=))
+        (words (apothecary.rpc::rust-split-whitespace mnemonic)))
+    (format t "~a~%" rule)
+    (format t "  WRITE DOWN THIS 24-WORD RECOVERY PHRASE AND STORE IT OFFLINE!~%")
+    (format t "  It recovers EVERY receiving and change address in this HD wallet.~%")
+    (format t "~a~%" rule)
+    (loop for row from 0 for chunk = (subseq words (* row 6) (min (length words) (* (1+ row) 6)))
+          while chunk
+          do (format t "  ~{~a~^ ~}~%"
+                     (loop for word in chunk for i from 0
+                           collect (format nil "~2@a. ~12a" (+ (* row 6) i 1) word))))
+    (format t "~a~%" (make-string 72 :initial-element #\-))
+    (format t "  Mnemonic: ~a~%" mnemonic)
+    (format t "~a~%" rule)))
+
+;;; utxos / seen_addresses over RPC
+
+(defun hash32-from-json (v)
+  "A serde [u8; 32]: a JSON array of 32 integers."
+  (let ((items (and (consp v) (eq (car v) :arr) (cdr v))))
+    (unless (and (= (length items) 32) (every (lambda (x) (and (integerp x) (<= 0 x 255))) items))
+      (fail "invalid type: expected an array of 32 bytes"))
+    (coerce items '(simple-array (unsigned-byte 8) (*)))))
+
+(defun spendable-from-json (v)
+  "SpendableUtxo: (list outpoint-key utxo mature-p)."
+  (let* ((op (jfield v "outpoint")) (u (jfield v "utxo")) (o (jfield u "output")))
+    (list (logior (ash (jfield op "height") 64) (ash (jfield op "tx_index") 32) (jfield op "out_index"))
+          (make-utxo (hash32-from-json (jfield u "txid"))
+                     (make-instance 'output :addr-version (jfield o "addr_version")
+                                            :addr-hash (hash32-from-json (jfield o "addr_hash"))
+                                            :amount (jfield o "amount"))
+                     (eq (jfield u "is_coinbase") t))
+          (eq (jfield v "mature") t))))
+
+(defun rpc-fetch-utxos-chunked (rpc cookie hashes-hex)
+  (let ((out '()) (seen (make-hash-table)))
+    (loop for start from 0 below (length hashes-hex) by +max-addr-hash-filter+
+          do (let ((chunk (subseq hashes-hex start (min (length hashes-hex) (+ start +max-addr-hash-filter+)))))
+               (dolist (item (cdr (call-rpc! rpc "utxos" (apothecary.rpc::obj "addr_hashes" (cons :arr chunk)) cookie)))
+                 (let ((s (spendable-from-json item)))
+                   (unless (gethash (first s) seen)
+                     (setf (gethash (first s) seen) t)
+                     (push s out))))))
+    (nreverse out)))
+
+(defun rpc-fetch-seen-addresses-chunked (rpc cookie hashes)
+  "(values list-of-hashes supported-p)."
+  (let ((seen '()))
+    (loop for start from 0 below (length hashes) by +max-addr-hash-filter+
+          do (let ((chunk (mapcar #'hex-string (subseq hashes start (min (length hashes) (+ start +max-addr-hash-filter+))))))
+               (multiple-value-bind (r err)
+                   (call-rpc rpc "seen_addresses" (apothecary.rpc::obj "addr_hashes" (cons :arr chunk)) cookie)
+                 (cond ((and err (search "unknown method" err)) (return-from rpc-fetch-seen-addresses-chunked (values nil nil)))
+                       (err (fail "~a" err))
+                       (t (dolist (h (cdr r))
+                            (multiple-value-bind (raw e) (and (stringp h) (apothecary.rpc::hex-decode h))
+                              (when (and raw (not e) (= (length raw) 32)) (push raw seen)))))))))
+    (values (remove-duplicates (nreverse seen) :test #'equalp) t)))
+
+(defun live-utxo-table (list)
+  (let ((h (make-hash-table))) (dolist (s list h) (setf (gethash (first s) h) (second s)))))
+
+(defun wallet-hash-hexes (wallet) (mapcar #'w:key-addr-hash-hex (w:wallet-keys wallet)))
+
+;;; --- wallet subcommands ------------------------------------------------------------------
+
+(defparameter +wallet-usage+
+  "Manage local SQIsign Round-3 HD & encrypted wallets
+
+Usage: scruple wallet <COMMAND>
+
+Commands:
+  new            Create a new HD SQIsign wallet (prints 24-word BIP-39 mnemonic backup) or derive the next address if wallet exists
+  recover        Recover a deterministic SQIsign HD wallet from a 24-word BIP-39 mnemonic
+  rescan         Rescan a running node's UTXO set and ever-seen address index to discover all used receive & change HD addresses
+  clear-pending  Clear local pending outgoing UTXO spend locks (escape hatch if a broadcast tx expired or was dropped)
+  list           List addresses stored in a wallet file
+  pubkey         Print the 83-byte SQIsign public key hex (166 hex chars) for a wallet address index so cosigners can build a multisig vault
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+")
+
+(defun cmd-wallet-new (args)
+  (let* ((o (parse-args args '(("wallet" :value) ("encrypt" :flag) ("passphrase" :value) ("entropy-dice" :value)
+                               ("entropy-coins" :value) ("entropy-hex" :value) ("entropy-text" :value)
+                               ("no-mix-os-rng" :flag))))
+         (path (or (opt o "wallet") "./wallet.json"))
+         (dice (opt o "entropy-dice")) (coins (opt o "entropy-coins"))
+         (hexent (opt o "entropy-hex")) (text (opt o "entropy-text"))
+         (no-mix (opt o "no-mix-os-rng"))
+         (byoe (count-if #'identity (list dice coins hexent text))))
+    (when (> byoe 1)
+      (fail "specify at most one of --entropy-dice, --entropy-coins, --entropy-hex, or --entropy-text"))
+    (when (and no-mix (zerop byoe))
+      (fail "--no-mix-os-rng requires one of --entropy-dice, --entropy-coins, --entropy-hex, or --entropy-text"))
+    (with-lock (path)
+      (if (not (path-exists-p path))
+          (let ((mix (not no-mix)))
+            (multiple-value-bind (wallet mnemonic note)
+                (with-wallet-errors
+                  (cond (dice (multiple-value-bind (cnt bits) (w:estimate-dice-entropy-bits dice)
+                                (multiple-value-bind (wl m) (w:create-from-entropy-32 (w:entropy-from-dice-rolls dice mix))
+                                  (values wl m (format nil "dice (~d rolls, ~,1f bits, ~a)" cnt bits
+                                                       (if mix "mixed with 32 B OS RNG" "pure BYOE"))))))
+                        (coins (multiple-value-bind (cnt bits) (w:estimate-coin-entropy-bits coins)
+                                 (multiple-value-bind (wl m) (w:create-from-entropy-32 (w:entropy-from-coin-flips coins mix))
+                                   (values wl m (format nil "coins (~d flips, ~,1f bits, ~a)" cnt bits
+                                                        (if mix "mixed with 32 B OS RNG" "pure BYOE"))))))
+                        (hexent (multiple-value-bind (wl m) (w:create-from-entropy-32 (w:entropy-from-hex hexent mix))
+                                  (values wl m (format nil "hex (~a)" (if mix "mixed with 32 B OS RNG" "pure 256-bit hex")))))
+                        (text (multiple-value-bind (wl m) (w:create-from-entropy-32 (w:entropy-from-text text mix))
+                                (values wl m (format nil "text (~d bytes, ~a)" (length (apothecary.rpc::utf8 text))
+                                                     (if mix "mixed with 32 B OS RNG" "pure BYOE")))))
+                        (t (w:create-new))))
+              (let ((pass (new-wallet-passphrase (opt o "passphrase") (opt o "encrypt"))))
+                (save-wallet! wallet path pass)
+                (format t "Created new SQIsign Level 1 HD wallet in ~a (~a):~%" path
+                        (if pass "encrypted (Argon2id + ChaCha20-Poly1305)" "unencrypted"))
+                (when note (format t "  entropy: ~a~%" note))
+                (print-mnemonic-backup mnemonic)
+                (format t "  [0] ~a~%" (w:key-address (first (w:wallet-keys wallet)))))))
+          (progn
+            (when (opt o "encrypt")
+              (fail "wallet already exists; `--encrypt` only applies when creating a new wallet"))
+            (when (or (plusp byoe) no-mix)
+              (fail "wallet already exists; BYOE entropy flags only apply when creating a new wallet"))
+            (multiple-value-bind (wallet encrypted pass) (load-existing-wallet path (opt o "passphrase"))
+              (declare (ignore encrypted))
+              (let ((rec (with-wallet-errors (w:try-next-receive-address wallet))))
+                (save-wallet! wallet path pass)
+                (format t "Derived new SQIsign Level 1 address in ~a:~%" path)
+                (format t "  [~d] ~a~%" (or (w:key-index rec) (max 0 (1- (length (w:wallet-keys wallet)))))
+                        (w:key-address rec)))))))))
+
+(defun cmd-wallet-recover (args)
+  (let* ((o (parse-args args '(("mnemonic" :value) ("wallet" :value) ("encrypt" :flag) ("passphrase" :value)
+                               ("gap-limit" :value))))
+         (path (or (opt o "wallet") "./wallet.json"))
+         (gap (let ((g (opt o "gap-limit"))) (if g (parse-uint g "--gap-limit <GAP_LIMIT>" +u32-max+) w:+default-gap-limit+))))
+    (flet ((refuse () (fail "wallet file ~a already exists; refusing to overwrite it (choose another --wallet path)" path)))
+      (when (path-exists-p path) (refuse))
+      (with-lock (path)
+        (when (path-exists-p path) (refuse))
+        (let* ((mnemonic (or (opt o "mnemonic") (read-secret-line "Enter 24-word recovery phrase: ")))
+               (wallet (with-wallet-errors (w:from-mnemonic mnemonic gap)))
+               (pass (new-wallet-passphrase (opt o "passphrase") (opt o "encrypt"))))
+          (save-wallet! wallet path pass)
+          (format t "Recovered SQIsign HD wallet to ~a (~a, ~d initial addresses derived).~%" path
+                  (if pass "encrypted (Argon2id + ChaCha20-Poly1305)" "unencrypted")
+                  (length (w:wallet-keys wallet)))
+          (let ((first (first (w:wallet-keys wallet))))
+            (when first (format t "  [0] ~a~%" (w:key-address first))))
+          (format t "Next: run `scruple wallet rescan --wallet ~a` against a synced node to discover all UTXOs.~%" path))))))
+
+(defun cmd-wallet-rescan (args)
+  (let* ((o (parse-args args (append +client-flags+ '(("wallet" :value) ("passphrase" :value) ("gap-limit" :value)))))
+         (rpc (resolve-client-rpc-addr (opt o "rpc") (parse-network (opt o "network"))))
+         (path (or (opt o "wallet") "./wallet.json"))
+         (gap (let ((g (opt o "gap-limit"))) (if g (parse-uint g "--gap-limit <GAP_LIMIT>" +u32-max+) w:+default-gap-limit+))))
+    (with-lock (path)
+      (let ((cookie (resolve-rpc-auth (opt o "cookie") (or (opt o "data-dir") "./data"))))
+        (multiple-value-bind (wallet encrypted pass) (load-existing-wallet path (opt o "passphrase"))
+          (declare (ignore encrypted))
+          (let ((summary
+                  (with-wallet-errors
+                    (w:rescan-with-seen-query
+                     wallet gap
+                     (lambda (hashes)
+                       (mapcar (lambda (s) (cons (first s) (second s)))
+                               (rpc-fetch-utxos-chunked rpc cookie (mapcar #'hex-string hashes))))
+                     (lambda (hashes) (values (rpc-fetch-seen-addresses-chunked rpc cookie hashes)))))))
+            (save-wallet! wallet path pass)
+            (let ((total (getf summary :total-balance)))
+              (format t "Rescan complete for ~a:~%" path)
+              (format t "  total_addresses:    ~d~%" (length (w:wallet-keys wallet)))
+              (format t "  newly_derived:      ~d~%" (getf summary :derived-keys))
+              (format t "  matched_utxos:      ~d~%" (getf summary :matched-utxos))
+              (format t "  total_balance:      ~a~a ~a (~d grains)~%" +symbol+ (format-scruples total) +ticker+ total)
+              (when (getf summary :highest-used-index)
+                (format t "  highest_used_index: ~d~%" (getf summary :highest-used-index))))))))))
+
+(defun cmd-wallet-clear-pending (args)
+  (let* ((o (parse-args args '(("wallet" :value) ("passphrase" :value))))
+         (path (or (opt o "wallet") "./wallet.json")))
+    (with-lock (path)
+      (multiple-value-bind (wallet encrypted pass) (load-existing-wallet path (opt o "passphrase"))
+        (declare (ignore encrypted))
+        (let ((utxos (hash-table-count (w:wallet-pending-spent wallet)))
+              (raw (hash-table-count (w:wallet-pending-tx-raw wallet))))
+          (w:clear-pending-spent wallet)
+          (save-wallet! wallet path pass)
+          (format t "Cleared ~d pending outgoing UTXO lock(s) and ~d pending raw tx(s) in ~a.~%" utxos raw path))))))
+
+(defun direction-debug (d)
+  (cond ((string= d "sent") "Sent") ((string= d "received") "Received") (t "Mined")))
+
+(defun cmd-wallet-list (args)
+  (let* ((o (parse-args args '(("network" :value) ("wallet" :value) ("passphrase" :value))))
+         (network (parse-network (opt o "network")))
+         (path (or (opt o "wallet") "./wallet.json")))
+    (unless (path-exists-p path)
+      (format t "Wallet file ~a does not exist yet.~%" path)
+      (return-from cmd-wallet-list))
+    (multiple-value-bind (wallet encrypted) (load-existing-wallet path (opt o "passphrase"))
+      (format t "Wallet: ~a (type=~a, encrypted=~a, keys=~d, pending_outgoing_utxos=~d)~%" path
+              (if (w:wallet-hd-p wallet) "HD" "legacy") (if encrypted "true" "false")
+              (length (w:wallet-keys wallet)) (hash-table-count (w:wallet-pending-spent wallet)))
+      (if (null (w:wallet-keys wallet))
+          (format t "  (no addresses)~%")
+          (loop for k in (w:wallet-keys wallet) for i from 0
+                do (let ((idx (let ((x (w:key-index k)))
+                                (cond ((null x) (format nil "[legacy-~d]" i))
+                                      ((oddp x) (format nil "[~d] (change)" x))
+                                      (t (format nil "[~d] (receive)" x)))))
+                         (h (and network (ignore-errors (w:key-addr-hash k)))))
+                     (if h
+                         (format t "  ~a ~a  (legacy: ~a)~%" idx
+                                 (w:format-address-bech32m network +addr-version-v1+ h) (w:key-address k))
+                         (format t "  ~a ~a~%" idx (w:key-address k))))))
+      (when (w:wallet-tx-history wallet)
+        (format t "Recent local transactions:~%")
+        (loop for e in (reverse (w:wallet-tx-history wallet)) repeat 10
+              do (let* ((txid (w:entry-txid-hex e))
+                        (status (or (gethash txid (w:wallet-tx-statuses wallet))
+                                    (if (w:entry-confirmed e) "confirmed" "pending"))))
+                   (format t "  ~a..  ~a  ~a~a ~a  fee=~a~a  [~a]~%"
+                           (subseq txid 0 (min 16 (length txid))) (direction-debug (w:entry-direction e))
+                           +symbol+ (format-scruples (w:entry-amount e)) +ticker+
+                           +symbol+ (format-scruples (w:entry-fee e)) status)))))))
+
+(defun cmd-wallet-pubkey (args)
+  (let* ((o (parse-args args '(("wallet" :value) ("index" :value) ("passphrase" :value))))
+         (path (or (opt o "wallet") "./wallet.json"))
+         (index (let ((i (opt o "index"))) (if i (parse-uint i "--index <INDEX>" +u32-max+) 0))))
+    (let* ((wallet (load-existing-wallet path (opt o "passphrase")))
+           (keys (w:wallet-keys wallet))
+           (rec (or (find index keys :key #'w:key-index :test #'eql) (nth index keys))))
+      (unless rec
+        (fail "wallet ~a has no key at index ~d (has ~d key(s))" path index (length keys)))
+      (format t "~a~%" (w:key-pubkey-hex rec)))))
+
+(defun cmd-wallet (args)
+  (let ((sub (first args)) (rest (rest args)))
+    (cond ((null sub) (write-string +wallet-usage+ *error-output*) (finish-output *error-output*)
+           (sb-ext:exit :code 2 :abort t))
+          ((member sub '("help" "-h" "--help") :test #'string=) (write-string +wallet-usage+))
+          ((string= sub "new") (cmd-wallet-new rest))
+          ((string= sub "recover") (cmd-wallet-recover rest))
+          ((string= sub "rescan") (cmd-wallet-rescan rest))
+          ((string= sub "clear-pending") (cmd-wallet-clear-pending rest))
+          ((string= sub "list") (cmd-wallet-list rest))
+          ((string= sub "pubkey") (cmd-wallet-pubkey rest))
+          (t (usage-fail "unrecognized subcommand '~a'" sub)))))
+
+;;; --- balance -----------------------------------------------------------------------------
+
+(defun cmd-balance (args)
+  (let* ((o (parse-args args (append +client-flags+ '(("wallet" :value) ("passphrase" :value)))))
+         (rpc (resolve-client-rpc-addr (opt o "rpc") (parse-network (opt o "network"))))
+         (path (or (opt o "wallet") "./wallet.json"))
+         (cookie (resolve-rpc-auth (opt o "cookie") (or (opt o "data-dir") "./data"))))
+    (multiple-value-bind (wallet encrypted pass) (load-existing-wallet path (opt o "passphrase"))
+      (declare (ignore encrypted))
+      (let ((hashes (wallet-hash-hexes wallet)))
+        (when (null hashes)
+          (format t "Wallet has no addresses yet.~%")
+          (return-from cmd-balance))
+        (let* ((list (rpc-fetch-utxos-chunked rpc cookie hashes))
+               (live (live-utxo-table list))
+               (prev-pending (hash-table-count (w:wallet-pending-spent wallet)))
+               (prev-statuses (hash-table-count (w:wallet-tx-statuses wallet)))
+               (prev-raw (hash-table-count (w:wallet-pending-tx-raw wallet))))
+          (w:reconcile-with-utxos wallet live)
+          (when (or (/= prev-pending (hash-table-count (w:wallet-pending-spent wallet)))
+                    (/= prev-statuses (hash-table-count (w:wallet-tx-statuses wallet)))
+                    (/= prev-raw (hash-table-count (w:wallet-pending-tx-raw wallet))))
+            (handler-case
+                (let ((lock (w:acquire-wallet-lock path)))
+                  (unwind-protect
+                       (handler-case (w:save-with-passphrase wallet path pass)
+                         (w:wallet-error (e) (warn* "[warn] failed to persist reconciled wallet ~a: ~a" path
+                                                    (w:wallet-error-text e))))
+                    (w:release-wallet-lock lock)))
+              (w:wallet-error (e)
+                (unless (eq (w:wallet-error-kind e) :locked)
+                  (warn* "[warn] failed to lock wallet ~a for reconciliation: ~a" path (w:wallet-error-text e))))))
+          (let ((spendable 0) (immature 0) (pending 0) (frozen 0) (count 0))
+            (loop for (key u mature) in list
+                  for amt = (output-amount (utxo-output u))
+                  do (cond ((w:pending-p wallet key) (incf pending amt))
+                           ((w:frozen-p wallet key) (incf frozen amt))
+                           (mature (incf spendable amt) (incf count))
+                           (t (incf immature amt))))
+            (format t "spendable: ~a~a ~a (~d grains, ~d UTXOs)~%" +symbol+ (format-scruples spendable) +ticker+ spendable count)
+            (when (plusp immature)
+              (format t "immature:  ~a~a ~a (~d grains)~%" +symbol+ (format-scruples immature) +ticker+ immature))
+            (when (plusp frozen)
+              (format t "frozen:    ~a~a ~a (~d grains)~%" +symbol+ (format-scruples frozen) +ticker+ frozen))
+            (when (plusp pending)
+              (format t "pending:   ~a~a ~a (~d grains locked in unconfirmed outgoing tx)~%"
+                      +symbol+ (format-scruples pending) +ticker+ pending))))))))
+
 ;;; --- node -----------------------------------------------------------------------------
 
 (defparameter +node-flags+
@@ -591,8 +978,7 @@ error-text) with the reference's texts."
   "The reference release whose command line this one follows.")
 
 (defparameter +unsupported+
-  '(("wallet" . "wallet management") ("multisig" . "multisig vaults") ("balance" . "wallet balances")
-    ("send" . "sending") ("bump-fee" . "fee bumping")))
+  '(("multisig" . "multisig vaults")))
 
 (defparameter +usage+
   "Scruple (XSL / ℈) — minimalist post-quantum (SQIsign Round-3 + RandomX) UTXO cryptocurrency node
@@ -627,8 +1013,10 @@ Options:
           ((string= cmd "genesis") (cmd-genesis rest))
           ((string= cmd "info") (cmd-info rest))
           ((string= cmd "mine") (cmd-mine rest))
+          ((string= cmd "wallet") (cmd-wallet rest))
+          ((string= cmd "balance") (cmd-balance rest))
           ((assoc cmd +unsupported+ :test #'string=)
-           (fail "~a is not supported by the CL node yet (needs the wallet layer and SQIsign signing)"
+           (fail "~a are not supported by the CL node yet (MultisigVault / PartialTx are not ported)"
                  (cdr (assoc cmd +unsupported+ :test #'string=))))
           (t (usage-fail "unrecognized subcommand '~a'" cmd)))))
 
@@ -637,6 +1025,6 @@ Options:
   (handler-case (progn (run args) (finish-output) (sb-ext:exit :code 0))
     (cli-error (e)
       (finish-output)
-      (format *error-output* "~&error: ~a~%" (cli-error-text e))
+      (format *error-output* "error: ~a~%" (cli-error-text e))
       (finish-output *error-output*)
       (sb-ext:exit :code (cli-error-code e) :abort t))))

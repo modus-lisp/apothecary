@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: master_seed_hex must decode to 64 bytes

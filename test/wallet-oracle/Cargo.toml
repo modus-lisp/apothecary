@@ -1,0 +1,12 @@
+# The reference crate's own HD derivation, keygen and signing, for apothecary's
+# wallet tests (test/fixtures/wallet/hd-a.txt).  Builds offline against the
+# reference checkout and its lock file:
+#   cp ~/scruple-mining/scruple/Cargo.lock . && cargo build --offline --release
+[package]
+name = "sqoracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+scruple = { path = "../../../../scruple-mining/scruple" }
+hex = "0.4"
