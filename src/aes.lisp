@@ -33,7 +33,7 @@
 (defun %rotl32 (x n) (logand #xffffffff (logior (ash x n) (ash x (- n 32))))))
 
 (declaim (type u32-table +aes-tables+))
-(sb-ext:defglobal +aes-tables+
+(defglobal* +aes-tables+
   ;; [0..1023] encryption tables Te0..Te3, [1024..2047] decryption Td0..Td3
   (multiple-value-bind (s inv) (%aes-sbox)
     (let ((tab (make-array 2048 :element-type 'u32)))

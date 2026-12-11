@@ -56,7 +56,10 @@
   "Compute Dataset item number ITEM into OUT[OFF..OFF+8)."
   (funcall (the function (cache-item-fn cache)) (cache-memory cache) item out off))
 
-;;; --- the full 2 GiB Dataset ----------------------------------------------
+;;; --- the full 2 GiB Dataset (SBCL: mmap + raw stores; modus runs light mode) ---
+
+#+sbcl
+(progn
 
 (defstruct (dataset (:constructor %make-dataset))
   (sap (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
@@ -110,3 +113,4 @@
    (sb-alien:extern-alien "munmap" (function sb-alien:int sb-sys:system-area-pointer sb-alien:unsigned-long))
    (dataset-sap dataset) (dataset-bytes dataset))
   (setf (dataset-bytes dataset) 0))
+)

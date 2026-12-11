@@ -67,8 +67,17 @@
   (%make-vm :cache cache :dataset dataset))
 
 ;;; float bit casts
-(defmacro d->u64 (d) `(ldb (byte 64 0) (sb-kernel:double-float-bits ,d)))
-(defmacro u64->d (u) `(sb-kernel:%make-double-float (sb-c::mask-signed-field 64 ,u)))
+#+sbcl (defmacro d->u64 (d) `(ldb (byte 64 0) (sb-kernel:double-float-bits ,d)))
+#+sbcl (defmacro u64->d (u) `(sb-kernel:%make-double-float (sb-c::mask-signed-field 64 ,u)))
+#+modus (defmacro d->u64 (d)
+          (let ((x (gensym)))
+            `(let ((,x ,d))
+               (logior (ash (modus-int::%float-hi32 ,x) 32) (modus-int::%float-lo32 ,x)))))
+#+modus (defmacro u64->d (u)
+          (let ((x (gensym)))
+            `(let ((,x ,u))
+               (declare (type u64 ,x))
+               (modus-int::%make-typed-float (ldb (byte 32 32) ,x) (ldb (byte 32 0) ,x) 'double-float))))
 
 (declaim (inline small-positive-float-bits float-mask))
 (defun small-positive-float-bits (entropy)
@@ -174,11 +183,13 @@
 
 (declaim (inline set-rounding-mode))
 (defun set-rounding-mode (fprc)
-  (sb-int:set-floating-point-modes
-   :rounding-mode (svref #(:nearest :negative-infinity :positive-infinity :zero) fprc)))
+  #+sbcl (sb-int:set-floating-point-modes
+          :rounding-mode (svref #(:nearest :negative-infinity :positive-infinity :zero) fprc))
+  #+modus (modus-int::%set-fp-rounding-mode fprc))
 
-(defmacro %cvt-lo (w) `(coerce (the (signed-byte 32) (sb-c::mask-signed-field 32 (ldb (byte 32 0) ,w))) 'double-float))
-(defmacro %cvt-hi (w) `(coerce (the (signed-byte 32) (sb-c::mask-signed-field 32 (ldb (byte 32 32) ,w))) 'double-float))
+(defmacro %s32 (x) `(- (logxor (the (unsigned-byte 32) ,x) #x80000000) #x80000000))
+(defmacro %cvt-lo (w) `(coerce (the (signed-byte 32) (%s32 (ldb (byte 32 0) ,w))) 'double-float))
+(defmacro %cvt-hi (w) `(coerce (the (signed-byte 32) (%s32 (ldb (byte 32 32) ,w))) 'double-float))
 
 (defun execute-program (vm)
   (declare (optimize speed (safety 0) (debug 0)))
@@ -189,7 +200,7 @@
          (rr0 (aref rr 0)) (rr1 (aref rr 1)) (rr2 (aref rr 2)) (rr3 (aref rr 3))
          (em0 (vm-emask0 vm)) (em1 (vm-emask1 vm))
          (dataset (vm-dataset vm))
-         (dataset-sap (if dataset (dataset-sap dataset) (sb-sys:int-sap 0)))
+         #+sbcl (dataset-sap (if dataset (dataset-sap dataset) (sb-sys:int-sap 0)))
          (cache (vm-cache vm)) (item (vm-item vm))
          (offset (vm-dataset-offset vm))
          (ma (vm-ma vm)) (mx (vm-mx vm))
@@ -285,8 +296,10 @@
         (let ((addr (+ offset ma)))
           (declare (type fixnum addr))
           (if dataset
+              #+sbcl
               (dotimes (i 8)
                 (setf (aref r i) (logxor (aref r i) (sb-sys:sap-ref-64 dataset-sap (+ addr (* 8 i))))))
+              #-sbcl (error "full Dataset mode needs SBCL")
               (progn
                 (dataset-item cache (ash addr -6) item 0)
                 (dotimes (i 8)
@@ -316,17 +329,26 @@
   (let ((temp (vm-temp vm)) (sp (vm-scratchpad vm)))
     (replace temp (octets->words (blake2b 64 (to-octets input))))
     (fill-aes-1r temp sp +scratchpad-words+)
-    (let ((saved (sb-int:get-floating-point-modes)))
-      (unwind-protect
-           (sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow)
+    (flet ((chains ()
              (set-rounding-mode 0)
              (dotimes (chain +program-count+)
                (fill-aes-4r temp (vm-prog vm) (+ 16 +program-size+))
                (decode-program vm)
                (execute-program vm)
                (when (< chain (1- +program-count+))
-                 (replace temp (octets->words (blake2b 64 (register-file vm)))))))
-        (apply #'sb-int:set-floating-point-modes saved)))
+                 (replace temp (octets->words (blake2b 64 (register-file vm))))))))
+      #+sbcl
+      (let ((saved (sb-int:get-floating-point-modes)))
+        (unwind-protect
+             (sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow)
+               (chains))
+          (apply #'sb-int:set-floating-point-modes saved)))
+      ;; modus masks every FP trap already; the mode is saved and put back with the
+      ;; primitive itself
+      #+modus
+      (let ((saved (modus-int::%set-fp-rounding-mode 0)))
+        (unwind-protect (chains)
+          (modus-int::%set-fp-rounding-mode saved))))
     (let ((a (words 8)) (rf (register-file vm)))
       (hash-aes-1r sp +scratchpad-words+ a)
       (replace rf (words->octets a) :start1 192)
