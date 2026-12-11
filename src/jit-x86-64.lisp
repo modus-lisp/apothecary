@@ -60,8 +60,16 @@
 
 ;;; --- templates --------------------------------------------------------------
 
-(defstruct (template (:constructor make-template (bytes patch-at patch-size)))
+(defun %template-words (bytes)
+  "BYTES as little-endian u64 words, zero-padded: templates are stored a word at a time."
+  (let ((w (make-array (ceiling (length bytes) 8) :element-type '(unsigned-byte 64) :initial-element 0)))
+    (dotimes (i (length bytes) w)
+      (setf (aref w (floor i 8)) (logior (aref w (floor i 8)) (ash (aref bytes i) (* 8 (mod i 8))))))))
+
+(defstruct (template (:constructor make-template (bytes patch-at patch-size
+                                                  &aux (words (%template-words bytes)))))
   (bytes nil :type octets)
+  (words nil :type (simple-array (unsigned-byte 64) (*)))
   (patch-at -1 :type fixnum)
   (patch-size 0 :type fixnum))
 
@@ -237,13 +245,17 @@ KEY is only used for the shared table; callers look up their own cache first."
     (+ at n)))
 
 (defun %put-template (sap at tpl imm)
+  "Write TPL at AT, a word at a time (so up to 7 bytes past its end, which the next
+template, a jump fixup or the buffer's slack absorbs), patch in IMM, return the end."
   (declare (type template tpl) (type fixnum at) (type u64 imm)
            (type sb-sys:system-area-pointer sap) (optimize speed (safety 0)))
-  (let ((end (%put-bytes sap at (template-bytes tpl))))
-    (case (template-patch-size tpl)
-      (4 (setf (sb-sys:sap-ref-32 sap (+ at (template-patch-at tpl))) (ldb (byte 32 0) imm)))
-      (8 (setf (sb-sys:sap-ref-64 sap (+ at (template-patch-at tpl))) (ldb (byte 64 0) imm))))
-    end))
+  (let ((words (template-words tpl)))
+    (dotimes (i (length words))
+      (setf (sb-sys:sap-ref-64 sap (+ at (* 8 i))) (aref words i))))
+  (case (template-patch-size tpl)
+    (4 (setf (sb-sys:sap-ref-32 sap (+ at (template-patch-at tpl))) (ldb (byte 32 0) imm)))
+    (8 (setf (sb-sys:sap-ref-64 sap (+ at (template-patch-at tpl))) (ldb (byte 64 0) imm))))
+  (+ at (length (template-bytes tpl))))
 
 (defun %put-rel32-jump (sap at opcode2 target)
   "Two-byte 0F xx rel32 conditional jump to absolute code offset TARGET."
@@ -252,9 +264,142 @@ KEY is only used for the shared table; callers look up their own cache first."
         (sb-sys:sap-ref-32 sap (+ at 2)) (ldb (byte 32 0) (- target (+ at 6))))
   (+ at 6))
 
+;;; INSTRUCTION-KEY and INSTRUCTION-IMMEDIATE without branches: per-op masks say
+;;; which fields make up an op's shape.  Their CASEs on random opcodes mispredicted
+;;; several times an instruction, most of what compiling cost.  FAST-KEY must equal
+;;; INSTRUCTION-KEY, whose keys modus's dumped templates use (test/jit-keys.lisp).
+
+(defun %key-masks ()
+  "A (64 x 8) fixnum table, per op: d mask, s mask, m mask, const flag, x from aux,
+x from imm, x from cbranch mask length, immediate masked when s is the zero register."
+  (let ((v (make-array (* 64 8) :element-type 'fixnum :initial-element 0)))
+    (dotimes (o (length *ops*) v)
+      (flet ((set-row (d s m c xa xi xl memi)
+               (loop for x in (list d s m c xa xi xl memi) for j from 0
+                     do (setf (aref v (+ (* 8 o) j)) x))))
+        (cond ((= o (op :cbranch)) (set-row 31 0 0 0 0 0 63 0))
+              ((= o (op :iadd-rs)) (set-row 31 31 0 0 63 0 0 0))
+              ((member o (list (op :iror-i) (op :irol-i))) (set-row 31 0 0 0 0 63 0 0))
+              ((= o (op :cfround)) (set-row 0 31 0 0 0 63 0 0))
+              ((member o (list (op :isub-i) (op :imul-i) (op :ineg-r) (op :ixor-i)
+                               (op :fswap-r) (op :fscal-r) (op :fsqrt-r)))
+               (set-row 31 0 0 0 0 0 0 0))
+              ((= o (op :nop)) (set-row 0 0 0 0 0 0 0 0))
+              (t (set-row 31 31 7 1 0 0 0
+                          (if (member o (list (op :iadd-m) (op :isub-m) (op :imul-m) (op :imulh-m)
+                                              (op :ismulh-m) (op :ixor-m)))
+                              1 0))))))))
+
+(defun %mask-codes ()
+  "MASK-CODE by the mask's integer length (only L1/L2/L3 masks reach it)."
+  (let ((v (make-array 64 :element-type 'fixnum :initial-element 0)))
+    (setf (aref v (integer-length +l1-mask+)) 1 (aref v (integer-length +l2-mask+)) 2
+          (aref v (integer-length +l3-mask+)) 3)
+    v))
+
+(declaim (type (simple-array fixnum (512)) **key-masks**)
+         (type (simple-array fixnum (64)) **mask-codes**))
+(sb-ext:defglobal **key-masks** (%key-masks))
+(sb-ext:defglobal **mask-codes** (%mask-codes))
+
+(declaim (inline fast-key fast-immediate))
+(defun fast-key (op d s mask aux imm)
+  (declare (type fixnum op d s mask aux) (type u64 imm) (optimize speed (safety 0)))
+  (let* ((km **key-masks**) (r (* 8 op))
+         (x (logior (logand aux (aref km (+ r 4)))
+                    (logand (ldb (byte 6 0) imm) (aref km (+ r 5)))
+                    (logand (integer-length (ash mask -8)) (aref km (+ r 6))))))
+    (declare (type fixnum r x))
+    (logior op
+            (ash (logand d (aref km r)) 6)
+            (ash (logand s (aref km (+ r 1))) 11)
+            (ash x 16)
+            (ash (logand (aref **mask-codes** (integer-length mask)) (aref km (+ r 2))) 22)
+            (ash (logand (ldb (byte 1 3) s) (aref km (+ r 3))) 25))))
+
+(defun fast-immediate (op s imm mask)
+  (declare (type fixnum op s mask) (type u64 imm) (optimize speed (safety 0)))
+  ;; masked when s is the zero register (8) on an integer memory op
+  (let ((sel (logand (ldb (byte 1 3) s) (aref **key-masks** (+ (* 8 op) 7)))))
+    (declare (type bit sel))
+    (logand imm (ldb (byte 64 0) (logior mask (- sel 1))))))
+
+;;; Instruction templates for compilation live in one flat table shared by every VM:
+;;; open addressing on the 26-bit shape key, values packing where the bytes sit in
+;;; one word vector.  A per-VM hash table of template objects was a few hundred KB
+;;; per thread of scattered heap that each compile walked: with 48 threads it pushed
+;;; the RandomX working set out of L2/L3 (compile cost 0.47 ms/hash at 48 threads vs
+;;; 0.21 at 8).  Readers take no lock: an entry's words and value are stored before
+;;; its key, and x86 keeps stores in order.
+
+(defconstant +tpl-slots+ 32768)
+(defconstant +tpl-word-cap+ 131000)
+(defconstant +tpl-copy-words+ 5)        ; every instruction template is <= 40 bytes
+(declaim (type (simple-array (unsigned-byte 32) (#.+tpl-slots+)) **tpl-keys** **tpl-vals**)
+         (type (simple-array (unsigned-byte 64) (#.(+ +tpl-word-cap+ +tpl-copy-words+))) **tpl-words**))
+(sb-ext:defglobal **tpl-keys** (make-array +tpl-slots+ :element-type '(unsigned-byte 32)
+                                                        :initial-element #xFFFFFFFF))
+(sb-ext:defglobal **tpl-vals** (make-array +tpl-slots+ :element-type '(unsigned-byte 32)))
+(sb-ext:defglobal **tpl-words** (make-array (+ +tpl-word-cap+ +tpl-copy-words+) :element-type '(unsigned-byte 64)))
+(sb-ext:defglobal **tpl-word-n** 0)
+(sb-ext:defglobal **tpl-lock** (sb-thread:make-mutex :name "apothecary templates"))
+
+(declaim (inline %tpl-slot))
+(defun %tpl-slot (key)
+  "KEY's slot: where it is, or the empty slot where it would go."
+  (declare (type (unsigned-byte 26) key) (optimize speed (safety 0)))
+  (let ((keys **tpl-keys**)
+        (i (ldb (byte 15 0) (ash (* key 2654435761) -17))))
+    (declare (type fixnum i))
+    (loop (let ((k (aref keys i)))
+            (when (or (= k key) (= k #xFFFFFFFF)) (return i))
+            (setf i (logand (1+ i) (1- +tpl-slots+)))))))
+
+(defun %tpl-add (key op d s mask x)
+  "Assemble KEY's template into the flat table (under the lock); return its value."
+  (sb-thread:with-mutex (**tpl-lock**)
+    (let ((slot (%tpl-slot key)))
+      (if (= (aref **tpl-keys** slot) key)
+          (aref **tpl-vals** slot)
+          (let* ((tpl (%instruction-template key op d s mask x))
+                 (words (template-words tpl))
+                 (n (length (template-bytes tpl)))
+                 (off **tpl-word-n**)
+                 (psize (template-patch-size tpl))
+                 ;; no immediate: "patch" at the end, where the next write lands anyway
+                 (lo (if (zerop psize) n (template-patch-at tpl)))
+                 (val (logior (ash (1+ off) 13) (ash n 7) (ash lo 1) (if (= psize 8) 1 0))))
+            (assert (and (<= n (* 8 +tpl-copy-words+)) (< lo 64)
+                         (<= (+ off (length words)) +tpl-word-cap+)))
+            (replace **tpl-words** words :start1 off)
+            (setf **tpl-word-n** (+ off (length words))
+                  (aref **tpl-vals** slot) val)
+            (sb-thread:barrier (:write))
+            (setf (aref **tpl-keys** slot) key)
+            (when (> (* 2 **tpl-word-n**) +tpl-word-cap+) (warn "template table half full"))
+            val)))))
+
+(declaim (inline %put-flat))
+(defun %put-flat (sap at val imm)
+  "Write the flat-table template VAL at AT, patch IMM, return the end.  Branch-free:
+always 5 words (up to 39 bytes past the end) and two 4-byte patch stores, the high
+half going to the template's end unless the immediate is 8 bytes.  Bytes past the
+end are rewritten by the next template, a jump fixup or the loop tail."
+  (declare (type (unsigned-byte 32) val) (type fixnum at) (type u64 imm)
+           (type sb-sys:system-area-pointer sap) (optimize speed (safety 0)))
+  (let* ((words **tpl-words**) (off (1- (ash val -13))) (n (ldb (byte 6 7) val))
+         (lo (ldb (byte 6 1) val)) (wide (ldb (byte 1 0) val))
+         (hi (+ n (* wide (- (+ lo 4) n)))))
+    (declare (type fixnum off n lo hi) (type bit wide))
+    (dotimes (i +tpl-copy-words+)
+      (setf (sb-sys:sap-ref-64 sap (+ at (* 8 i))) (aref words (+ off i))))
+    (setf (sb-sys:sap-ref-32 sap (+ at lo)) (ldb (byte 32 0) imm)
+          (sb-sys:sap-ref-32 sap (+ at hi)) (ldb (byte 32 32) imm))
+    (+ at n)))
+
 (defun jit-compile-program (vm code)
   "Write native code for VM's decoded program into the CODE buffer (a SAP).
-Allocation-free once the VM's template cache is warm."
+Allocation-free once the shared template table is warm."
   (declare (optimize speed (safety 0)) (type sb-sys:system-area-pointer code))
   (let* ((ops (vm-op vm)) (dsts (vm-dst vm)) (srcs (vm-src vm)) (imms (vm-imm vm))
          (masks (vm-mask vm)) (auxs (vm-aux vm)) (rr (vm-read-regs vm))
@@ -263,23 +408,27 @@ Allocation-free once the VM's template cache is warm."
          (at 0))
     (declare (type fixnums ops dsts srcs masks auxs rr starts fixups) (type words imms)
              (type fixnum at nfix) (type hash-table cache))
-    (setf at (%put-template code at (prologue-template) 0))
+    ;; the 4 frame templates come from the VM's own small cache: **templates** is
+    ;; locked, and 4 lookups per program from 48 threads was a contended lock
+    (macrolet ((cached (key form)
+                 `(let ((k ,key))
+                    (or (gethash k cache) (setf (gethash k cache) ,form)))))
+    (setf at (%put-template code at (cached (ash 1 26) (prologue-template)) 0))
     (let ((loop-top at))
-      (setf at (%put-template code at (loop-head-template (aref rr 0) (aref rr 1)) 0))
+      (setf at (%put-template code at (cached (+ (ash 3 26) (* 8 (aref rr 0)) (aref rr 1))
+                                              (loop-head-template (aref rr 0) (aref rr 1)))
+                              0))
       (dotimes (pc +program-size+)
         (setf (aref starts pc) at)
         (let* ((op (aref ops pc)) (d (aref dsts pc)) (s (aref srcs pc))
                (mask (aref masks pc)) (aux (aref auxs pc)) (imm (aref imms pc))
-               (x (case op
-                    (#.(op :iadd-rs) aux)
-                    ((#.(op :iror-i) #.(op :irol-i)) (logand imm 63))
-                    (#.(op :cfround) imm)
-                    (t 0)))
-               (key (instruction-key op d s mask x))
-               (tpl (or (gethash key cache)
-                        (setf (gethash key cache) (%instruction-template key op d s mask x)))))
-          (declare (type fixnum op d s mask aux x key))
-          (setf at (%put-template code at tpl (instruction-immediate op s imm mask)))
+               (key (fast-key op d s mask aux imm))
+               (slot (%tpl-slot key))
+               (val (if (= (aref **tpl-keys** slot) key)
+                        (aref **tpl-vals** slot)
+                        (%tpl-add key op d s mask (ldb (byte 6 16) key)))))
+          (declare (type fixnum op d s mask aux key slot) (type (unsigned-byte 32) val))
+          (setf at (%put-flat code at val (fast-immediate op s imm mask)))
           (when (= op (op :cbranch))
             (setf (aref fixups nfix) at (aref fixups (1+ nfix)) (1+ aux))
             (incf nfix 2)
@@ -287,16 +436,19 @@ Allocation-free once the VM's template cache is warm."
       (setf (aref starts +program-size+) at)
       (loop for i of-type fixnum from 0 below nfix by 2
             do (%put-rel32-jump code (aref fixups i) #x84 (aref starts (aref fixups (1+ i)))))
-      (setf at (%put-template code at (loop-tail-template (aref rr 2) (aref rr 3)) 0))
+      (setf at (%put-template code at (cached (+ (ash 4 26) (* 8 (aref rr 2)) (aref rr 3))
+                                              (loop-tail-template (aref rr 2) (aref rr 3)))
+                              0))
       (setf at (%put-rel32-jump code at #x85 loop-top)))
-    (%put-template code at (epilogue-template) 0)))
+    (%put-template code at (cached (ash 2 26) (epilogue-template)) 0))))
 
 ;;; --- AES-NI helpers ----------------------------------------------------------
 
 (defun install-aes-constants (ctx)
-  ;; +0 gen1r keys (64), +64 hash1r initial state (64), +128 hash1r xkeys (32)
+  ;; +0 gen1r keys (64), +64 hash1r initial state (64), +128 hash1r xkeys (32),
+  ;; +160 gen4r keys (128)
   (let ((bytes (concatenate 'octets (%aes-words *gen1r-keys*) (%aes-words *hash1r-state*)
-                            (%aes-words *hash1r-xkeys*))))
+                            (%aes-words *hash1r-xkeys*) (%aes-words *gen4r-keys*))))
     (%put-bytes ctx +ctx-keys+ bytes)))
 
 (defun %loop-code (head body tail)
@@ -308,7 +460,8 @@ Allocation-free once the VM's template cache is warm."
     (concatenate 'octets head body jump tail)))
 
 (defun aes-code ()
-  "Native AesGenerator1R fill and AesHash1R.  Both take (ctx, scratchpad, blocks)."
+  "Native AesGenerator1R fill, AesHash1R and AesGenerator4R, each taking (ctx, out,
+blocks).  The 4R generator reads its state from the ctx and leaves it there."
   (with-regs
     (values
      (%loop-code
@@ -332,21 +485,35 @@ Allocation-free once the VM's template cache is warm."
                     (sb-assem:inst aesenc (%xmm 2) (%xmm 4))
                     (sb-assem:inst aesdec (%xmm 3) (%xmm 4))))
            (:lisp (dotimes (i 4) (sb-assem:inst movdqu (ea (+ +ctx-aes-out+ (* 16 i)) rdi) (%xmm i))))
-           (ret))))))
+           (ret)))
+     (%loop-code
+      (asm (:lisp (dotimes (i 4) (sb-assem:inst movdqu (%xmm i) (ea (+ +ctx-aes-state+ (* 16 i)) rdi))))
+           (:lisp (dotimes (i 8) (sb-assem:inst movdqu (%xmm (+ 4 i)) (ea (+ +ctx-keys+ 160 (* 16 i)) rdi)))))
+      (asm (:lisp (dotimes (r 4)
+                    (sb-assem:inst aesdec (%xmm 0) (%xmm (+ 4 r)))
+                    (sb-assem:inst aesenc (%xmm 1) (%xmm (+ 4 r)))
+                    (sb-assem:inst aesdec (%xmm 2) (%xmm (+ 8 r)))
+                    (sb-assem:inst aesenc (%xmm 3) (%xmm (+ 8 r)))))
+           (:lisp (dotimes (i 4) (sb-assem:inst movdqu (ea (* 16 i) rsi) (%xmm i))))
+           (add rsi 64) (dec rdx))
+      (asm (ret))))))
 
 (sb-ext:defglobal **aes-page** nil)
 (sb-ext:defglobal **aes-hash-sap** nil)
+(sb-ext:defglobal **aes-gen4r-sap** nil)
 
 (defun aes-page ()
-  "Executable page holding the AES routines: returns (values fill-sap hash-sap)."
+  "Executable page holding the AES routines: (values fill-sap hash-sap gen4r-sap)."
   (unless **aes-page**
-    (multiple-value-bind (fill hash) (aes-code)
+    (multiple-value-bind (fill hash gen4r) (aes-code)
       (let ((page (%mmap-exec 4096)))
         (%put-bytes page 0 fill)
         (%put-bytes page 2048 hash)
+        (%put-bytes page 3072 gen4r)
         (setf **aes-hash-sap** (sb-sys:sap+ page 2048)
+              **aes-gen4r-sap** (sb-sys:sap+ page 3072)
               **aes-page** page))))
-  (values **aes-page** **aes-hash-sap**))
+  (values **aes-page** **aes-hash-sap** **aes-gen4r-sap**))
 
 ;;; --- the JIT VM -------------------------------------------------------------
 
@@ -354,7 +521,7 @@ Allocation-free once the VM's template cache is warm."
   (ctx (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
   (sp-sap (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
   (code (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
-  (templates (make-hash-table) :type hash-table)          ; per-VM, unsynchronized
+  (templates (make-hash-table) :type hash-table)          ; per-VM frame templates, unsynchronized
   (starts (make-array (1+ +program-size+) :element-type 'fixnum) :type fixnums)
   (fixups (make-array (* 2 +program-size+) :element-type 'fixnum) :type fixnums)
   (h (words 8) :type words)
@@ -408,7 +575,10 @@ Allocation-free once the VM's template cache is warm."
   "RandomX hash of DATA[0,LEN) on a JIT-VM; the 32-octet result is (jit-vm-out vm).
 Allocation-free."
   (declare (type octets data) (type fixnum len))
-  (multiple-value-bind (fill-sap hash-sap) (aes-page)
+  (multiple-value-bind (fill-sap hash-sap gen4r-sap) (aes-page)
+    ;; typed, or the %CALL-AES alien-funcalls went through the generic &rest path
+    ;; and consed ~28 KB a hash (a stop-the-world GC every few seconds per thread)
+    (declare (type sb-sys:system-area-pointer fill-sap hash-sap gen4r-sap))
     (let ((ctx (jit-vm-ctx vm)) (temp (vm-temp vm)) (h (jit-vm-h vm)) (buf (jit-vm-buf vm)))
       (blake2b-words 64 data 0 len h buf)
       (replace temp h)
@@ -417,7 +587,11 @@ Allocation-free."
       (dotimes (i 8) (setf (aref temp i) (sb-sys:sap-ref-64 ctx (+ +ctx-aes-state+ (* 8 i)))))
       (setf (sb-sys:sap-ref-32 ctx +ctx-mxcsr+) +mxcsr-default+)
       (dotimes (chain +program-count+)
-        (fill-aes-4r temp (vm-prog vm) (+ 16 +program-size+))
+        ;; AesGenerator4R natively: state from TEMP, the program into (vm-prog vm)
+        (dotimes (i 8) (setf (sb-sys:sap-ref-64 ctx (+ +ctx-aes-state+ (* 8 i))) (aref temp i)))
+        (let ((prog (vm-prog vm)))
+          (sb-sys:with-pinned-objects (prog)
+            (%call-aes gen4r-sap ctx (sb-sys:vector-sap prog) (floor (+ 16 +program-size+) 8))))
         (decode-program vm)
         (jit-run-program vm)
         (when (< chain (1- +program-count+))
