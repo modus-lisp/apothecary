@@ -1,0 +1,8 @@
+network:              Devnet
+genesis_timestamp:    1796256000
+initial_target_bits:  0x200fffff
+genesis_commitment:   cf248a3083db565af180f02f121242d93c10882c7bdd8d45dd76d07f062fd876
+genesis_merkle_root:  b02896a8978277e45414dc6836c54c83046b043bfc9d4ade1357ebd1e855dbb0
+genesis_hash:         f581eafbef54b6ae4647bdee069b4c5a032ff1faf5ebc229498fdc6bd6a36036
+randomx_epoch0_seed:  b6f173fdd458b9d290db0e5fcb4f390d41c50c2ad34746482833ea910e4161e7
+genesis_bytes:        126 bytes

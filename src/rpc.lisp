@@ -1008,12 +1008,21 @@ fewest digits that reads back as X (what ryu prints), subnormals included."
           (find #\\ raw) (and (plusp n) (char= (char raw (1- n)) #\/))
           (and (find #\/ raw) (or (< (utf8-length raw) +min-static-rpc-token-len+) (not (base64-chars-p raw))))))))
 
+(defun file-io-error-text (path e)
+  "Rust's io::Error Display for a failed read of PATH: strerror and the errno."
+  (let ((errno (handler-case (let ((fd (sb-posix:open (namestring path) sb-posix:o-rdonly)))
+                               (sb-posix:close fd)
+                               (if (ignore-errors (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:stat (namestring path)))))
+                                   21 nil))
+                 (sb-posix:syscall-error (c) (sb-posix:syscall-errno c)))))
+    (if errno (format nil "~a (os error ~d)" (sb-int:strerror errno) errno) (princ-to-string e))))
+
 (defun read-rpc-cookie-file (path)
   "(values token NIL) or (values NIL message)."
   (let ((raw (handler-case (with-open-file (s path :element-type '(unsigned-byte 8))
                              (let ((b (make-octets (file-length s)))) (read-sequence b s) b))
                (error (e) (return-from read-rpc-cookie-file
-                            (values nil (format nil "failed to read RPC cookie ~a: ~a" path e)))))))
+                            (values nil (format nil "failed to read RPC cookie ~a: ~a" path (file-io-error-text path e))))))))
     (let ((s (utf8-decode-strict raw)))
       (if s
           (validate-rpc-cookie-chars s (format nil "RPC cookie file ~a" path))
@@ -2023,55 +2032,29 @@ bookkeeping. (values height became-tip-p) or signals CHAIN-ERROR."
 (defvar *mine-cache-lock* (sb-thread:make-mutex :name "rpc mine cache"))
 
 (defun mining-cache (node seed)
-  "A RandomX cache for SEED: the chain's own validation cache when it is for SEED
+  "A RandomX cache for SEED: the chain's own validation cache when it holds SEED
 (read-only once built, so it is shared), else one kept across mine calls."
-  (let ((rx (with-chain (node) (apothecary.chain::chain-rx-cache (node-chain node)))))
-    (if (and rx (equalp (car rx) seed))
-        (apothecary.randomx::vm-cache (cdr rx))
-        (sb-thread:with-mutex (*mine-cache-lock*)
-          (if (and *mine-cache* (equalp (car *mine-cache*) seed))
-              (cdr *mine-cache*)
-              (progn (setf *mine-cache* nil)
-                     (let ((c (apothecary.randomx:make-cache seed)))
-                       (setf *mine-cache* (cons seed c))
-                       c)))))))
+  (or (rx-engine-cache (apothecary.chain::chain-rx-engine (node-chain node)) seed)
+      (sb-thread:with-mutex (*mine-cache-lock*)
+        (if (and *mine-cache* (equalp (car *mine-cache*) seed))
+            (cdr *mine-cache*)
+            (progn (setf *mine-cache* nil)
+                   (let ((c (apothecary.randomx:make-cache seed)))
+                     (setf *mine-cache* (cons seed c))
+                     c))))))
 
-(defun mine-header (node seed header threads full-mem cancel)
-  "Search nonces from HEADER's nonce: worker I tries nonce+I, nonce+I+THREADS, ...
-(values solved-nonce-or-NIL hashes)."
-  (let* ((target (bits->target (header-target-bits header)))
-         (cache (mining-cache node seed))
-         (dataset (and full-mem (apothecary.randomx:make-dataset cache :threads threads)))
-         (found nil) (lock (sb-thread:make-mutex :name "rpc mine found"))
-         (counts (make-array threads :initial-element 0))
-         (start (header-nonce header))
-         (template (header-octets header)))
-    (unwind-protect
-         (flet ((worker (k)
-                  (let ((input (copy-seq template))
-                        (nonce (ldb (byte 64 0) (+ start k)))
-                        (vm (if full-mem
-                                (apothecary.randomx::make-jit-vm cache dataset)
-                                (apothecary.randomx:make-vm cache))))
-                    (unwind-protect
-                         (loop until (or found (car cancel))
-                               do (dotimes (i 8) (setf (aref input (+ +nonce-offset+ i)) (ldb (byte 8 (* 8 i)) nonce)))
-                                  (let ((h (if full-mem
-                                               (apothecary.randomx::jit-hash-octets vm input +header-len+)
-                                               (apothecary.randomx:vm-hash vm input))))
-                                    (incf (aref counts k))
-                                    (when (<= (loop for i below 32 sum (ash (aref h i) (* 8 (- 31 i)))) target)
-                                      (sb-thread:with-mutex (lock) (unless found (setf found nonce)))
-                                      (return)))
-                                  (setf nonce (ldb (byte 64 0) (+ nonce threads))))
-                      (when full-mem (apothecary.randomx::jit-vm-free vm))))))
-           (if (= threads 1)
-               (worker 0)
-               (mapc #'sb-thread:join-thread
-                     (loop for k below threads
-                           collect (let ((k k)) (sb-thread:make-thread (lambda () (worker k)) :name "rpc miner"))))))
-      (when dataset (apothecary.randomx:dataset-free dataset)))
-    (values found (reduce #'+ counts))))
+(defparameter *native-light-workers* t
+  "Light-mode mine workers on the native VM where the build has one (SBCL arm64,
+where every light VM on a cache shares one native copy of it).")
+
+(defun mine-header (node miner seed header threads cancel)
+  "RandomXMiner::mine_header for RPC mine: MINER keeps SEED's cache (the node's own
+when it holds it) and Dataset across calls.  (values solved-nonce-or-NIL hashes)."
+  (let ((counter (make-hash-counter)))
+    (values (rx-miner-mine miner seed (header-octets header) (header-target-bits header) threads cancel
+                           :make-cache (lambda (seed) (mining-cache node seed)) :counter counter
+                           :native-light *native-light-workers*)
+            (hash-count counter))))
 
 (defun rpc-mine (node params mine-lock)
   (multiple-value-bind (ver hash err) (address-param node params)
@@ -2090,7 +2073,9 @@ bookkeeping. (values height became-tip-p) or signals CHAIN-ERROR."
         (unless (sb-thread:grab-mutex mine-lock :waitp nil)
           (return-from rpc-mine (err-resp "another RPC mine operation is already in progress")))
         (unwind-protect
-             (let ((mined '()) (cancel (list nil)))
+             (let ((mined '()) (cancel (list nil)) (miner (make-rx-miner :full-mem full-mem)))
+              (unwind-protect
+               (progn
                (dotimes (i count)
                  (when (node-shutting-down-p node) (return-from rpc-mine (err-resp "node is shutting down")))
                  (multiple-value-bind (blk seed)
@@ -2103,7 +2088,7 @@ bookkeeping. (values height became-tip-p) or signals CHAIN-ERROR."
                                                         (sleep 0.1)))
                                     :name "rpc mine watcher")))
                      (multiple-value-bind (nonce hashes)
-                         (unwind-protect (mine-header node seed (block-header-of blk) threads full-mem cancel)
+                         (unwind-protect (mine-header node miner seed (block-header-of blk) threads cancel)
                            (setf (car done) t)
                            (sb-thread:join-thread watcher :default nil))
                        (unless nonce (return-from rpc-mine (err-resp "mining cancelled")))
@@ -2117,4 +2102,5 @@ bookkeeping. (values height became-tip-p) or signals CHAIN-ERROR."
                                      mined))
                            (chain-error (e) (return-from rpc-mine (err-resp (chain-error-text e))))))))))
                (ok-resp (obj "mined" (arr (nreverse mined)))))
+                (free-rx-miner miner)))
           (sb-thread:release-mutex mine-lock))))))

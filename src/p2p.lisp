@@ -2092,11 +2092,9 @@ first relayed block is not held up by it."
   (handler-case
       (let* ((cs (node-chain node))
              (seed (with-chain (node) (randomx-seed-for cs (1+ (chain-height cs)) (chain-tip-hash cs)))))
-        (unless (with-chain (node) (equalp (car (apothecary.chain::chain-rx-cache cs)) seed))
-          (let ((vm (apothecary.randomx:make-vm (apothecary.randomx:make-cache seed))))
-            (with-chain (node)
-              (unless (equalp (car (apothecary.chain::chain-rx-cache cs)) seed)
-                (setf (apothecary.chain::chain-rx-cache cs) (cons seed vm))))
+        (let ((engine (apothecary.chain::chain-rx-engine cs)))
+          (unless (rx-engine-cache engine seed)
+            (rx-engine-install engine seed (apothecary.randomx:make-cache seed))
             (log-at 1 "RandomX cache ready"))))
     (error (e) (log-at 0 "RandomX warmup failed: ~a" e))))
 

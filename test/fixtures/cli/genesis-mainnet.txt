@@ -1,0 +1,8 @@
+network:              Mainnet
+genesis_timestamp:    1796421600
+initial_target_bits:  0x1e0fffff
+genesis_commitment:   1480013b92d4322e5a072d7e8a8649c771fec4cad69733f24efca13b5f36ccd2
+genesis_merkle_root:  248cc859a9dd91f201d2918cca7a07939733cc6cba42099448d0cfb493ada4fd
+genesis_hash:         d8e64c7500b36853a63af1ce775ab29f8cd748670388ce232f5894d8590da512
+randomx_epoch0_seed:  7bd57bf72a5263ed09a75f3220c53b1996f7c84b9ecc95c18b77d79a559e11fb
+genesis_bytes:        126 bytes

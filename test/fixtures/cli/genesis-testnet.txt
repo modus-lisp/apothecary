@@ -1,0 +1,8 @@
+network:              Testnet
+genesis_timestamp:    1796256000
+initial_target_bits:  0x1f0fffff
+genesis_commitment:   bc42c365413e82e20808121ccc92490577b95179fa84ee2bdcfb3bc0d2449efa
+genesis_merkle_root:  2c523de865d5c3092a75102c25a0585a059a2a64c1b42a335f9e365652833d1f
+genesis_hash:         a87510c9982f68cadc8afadd628eee851bc7ac21fb4907363bf01b583699f34b
+randomx_epoch0_seed:  9855f54fb67f456d3c5d7617137ac3b080327b682953553ffe954b884bdf1191
+genesis_bytes:        126 bytes

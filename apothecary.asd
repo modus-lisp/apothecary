@@ -20,11 +20,13 @@
                              (:file "jit-a64-vm" :if-feature :arm64)
                              (:file "codec")
                              (:file "pow")
+                             (:file "engine")
                              (:file "chain")
                              (:file "mempool")
                              (:file "store")
                              (:file "p2p")
-                             (:file "rpc")))))
+                             (:file "rpc")
+                             (:file "client")))))
 
 (defsystem "apothecary/miner"
   :description "Solo miner for Scruple (XSL) using apothecary's native RandomX"

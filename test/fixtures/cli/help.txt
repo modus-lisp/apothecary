@@ -1,0 +1,19 @@
+Scruple (XSL / ℈) — minimalist post-quantum (SQIsign Round-3 + RandomX) UTXO cryptocurrency node
+
+Usage: scruple <COMMAND>
+
+Commands:
+  wallet    Manage local SQIsign Round-3 HD & encrypted wallets
+  multisig  Native M-of-N SQIsign multisig (`xsl2:`) address derivation & offline JSON cosigning
+  node      Run a full validating node (redb storage + RandomX PoW + SQIsign + P2P + cookie-auth JSON-RPC)
+  genesis   Inspect the deterministic Genesis block & RandomX Epoch-0 seed for a network
+  info      Query live chain status from a running node
+  mine      Mine RandomX blocks on a running node (multi-threaded, Light or 2 GB Full-Memory mode)
+  balance   Show mature, immature, and pending outgoing balances for a wallet
+  send      Build, sign (SQIsign Round-3), and broadcast a single or multi-recipient batch transaction
+  bump-fee  Bump the fee of a stuck unconfirmed transaction via Ownership-Proven FSS-RBF (preserves all recipient outputs)
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

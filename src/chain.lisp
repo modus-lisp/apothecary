@@ -430,7 +430,7 @@ Returns the undo log."
    (tip :initform nil :accessor chain-tip)
    (best-header :initform nil :accessor chain-best-header)
    (best-header-body-validated-p :initform t :accessor chain-best-header-body-validated-p)
-   (rx-cache :initform nil :accessor chain-rx-cache)    ; (seed . vm)
+   (rx-engine :initform (make-rx-engine) :accessor chain-rx-engine) ; pow.rs RandomXEngine
    ;; mempool state (chain.rs ChainState mempool fields; logic in mempool.lisp)
    (mempool :initform (make-hash-table :test 'equalp) :reader chain-mempool)       ; txid -> mempool-entry
    (mempool-spent :initform (make-hash-table) :reader chain-mempool-spent)         ; outpoint key -> txid
@@ -552,12 +552,8 @@ Returns the undo log."
     rev))   ; oldest first
 
 (defun pow-ok-p (cs header seed)
-  (let ((cache (chain-rx-cache cs)))
-    (unless (and cache (equalp (car cache) seed))
-      (setf cache (cons seed (apothecary.randomx:make-vm (apothecary.randomx:make-cache seed)))
-            (chain-rx-cache cs) cache))
-    (let ((hash (apothecary.randomx:vm-hash (cdr cache) (to-bytes header))))
-      (hash-meets-target-p hash (header-target-bits header)))))
+  (hash-meets-target-p (rx-engine-hash (chain-rx-engine cs) seed (to-bytes header))
+                       (header-target-bits header)))
 
 
 (defun validate-header-against-parent (cs header)
@@ -817,6 +813,7 @@ older bodies and undo logs and advance pruned-below."
 ;;; --- locators and header serving (chain.rs) ----------------------------------
 
 (defun %locator (cs top hash-at)
+  (declare (ignore cs))
   (let ((loc '()) (h top) (step 1) (count 0))
     (loop
       (let ((x (funcall hash-at h))) (when x (push x loc)))
