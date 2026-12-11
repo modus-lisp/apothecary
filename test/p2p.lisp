@@ -5,8 +5,10 @@
 ;;;;   sbcl --script test/p2p.lisp
 
 (require :asdf)
-(push #p"/home/claude/modus-lisp/apothecary/" asdf:*central-registry*)
-(push #p"/home/claude/modus-lisp/natrium/" asdf:*central-registry*)
+(defvar cl-user::*apothecary-root*
+  (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*)))
+(push cl-user::*apothecary-root* asdf:*central-registry*)
+(push (merge-pathnames "../natrium/" cl-user::*apothecary-root*) asdf:*central-registry*)
 (let ((*error-output* (make-broadcast-stream))) (asdf:load-system "apothecary"))
 
 (in-package :apothecary.p2p)
@@ -77,8 +79,8 @@
 (let ((remotes (mapcar (lambda (s) (or (parse-ipv4 s) (parse-ipv6 s)))
                        '("127.0.0.1" "8.8.8.8" "192.168.1.5" "2001:db8::1" "::ffff:1.2.3.4" "::1")))
       (n 0) (bad 0))
-  (with-open-file (cin "/home/claude/modus-lisp/apothecary/test/fixtures/addr/corpus.txt" :external-format :utf-8)
-    (with-open-file (rin "/home/claude/modus-lisp/apothecary/test/fixtures/addr/rust.out" :external-format :utf-8)
+  (with-open-file (cin (merge-pathnames "test/fixtures/addr/corpus.txt" cl-user::*apothecary-root*) :external-format :utf-8)
+    (with-open-file (rin (merge-pathnames "test/fixtures/addr/rust.out" cl-user::*apothecary-root*) :external-format :utf-8)
       (loop for a = (read-line cin nil) for want = (read-line rin nil)
             while a
             do (incf n)
