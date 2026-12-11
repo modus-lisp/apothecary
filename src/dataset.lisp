@@ -49,14 +49,63 @@
          (gen (make-blake-gen key))
          (programs (loop repeat +cache-accesses+ collect (generate-superscalar gen))))
     (%make-cache :key key :memory memory :programs programs
-                 :item-fn (let ((*error-output* (make-broadcast-stream)))
+                 :item-fn #+(and sbcl arm64) (a64-superscalar-item-fn programs) ; jit-a64.lisp
+                          #-(and sbcl arm64)
+                          (let ((*error-output* (make-broadcast-stream)))
                             (compile nil (dataset-item-lambda programs))))))
 
 (defun dataset-item (cache item &optional (out (words 8)) (off 0))
   "Compute Dataset item number ITEM into OUT[OFF..OFF+8)."
   (funcall (the function (cache-item-fn cache)) (cache-memory cache) item out off))
 
-;;; --- the full 2 GiB Dataset (SBCL: mmap + raw stores; modus runs light mode) ---
+;;; --- the full 2 GiB Dataset (SBCL: mmap + raw stores; modus: one packed u64 vector) ---
+
+#+modus
+(progn
+
+(defstruct (dataset (:constructor %make-dataset))
+  (words (words 0) :type words)
+  (huge nil))
+
+(defun %static-words (n)
+  "N zeroed u64 words outside the heap (MODUS:MAKE-STATIC-VECTOR: its own anonymous
+mmap, never copied or scanned by the collector)."
+  (modus:make-static-vector n :element-type '(unsigned-byte 64)))
+
+(defun %advise-huge (v)
+  "madvise(MADV_HUGEPAGE) V's mapping; T if the kernel took it.  Called AFTER the fill:
+advised first, every page fault ran synchronous compaction (THP defrag=madvise), and
+on a fragmented host the 14 fill threads spent 99% of their time in the kernel."
+  (let ((base (- (modus-int::%val->word v) 9)))
+    (and (zerop (mod base 4096))
+         (eql 0 (ignore-errors
+                 (modus-int::syscall6 28 base (+ 16 (* 8 (length v))) 14 0 0 0))))))
+
+(defun make-dataset (cache &key (threads 1))
+  "Allocate and fill the full Dataset for CACHE using THREADS threads (at most 15 on
+hosted modus): one static packed (UNSIGNED-BYTE 64) vector of 8 words per item."
+  (let ((w (%static-words (* 8 +dataset-items+))))
+   (let ((per (ceiling +dataset-items+ threads)))
+    (flet ((fill-range (start end)
+             (loop for item from start below end
+                   do (dataset-item cache item w (* 8 item)))))
+      (if (= threads 1)
+          (fill-range 0 +dataset-items+)
+          (let ((workers (loop for k below threads
+                               for start = (* k per)
+                               for end = (min +dataset-items+ (+ start per))
+                               when (< start end)
+                                 collect (let ((s start) (e end))
+                                           (sb-thread:make-thread (lambda () (fill-range s e))
+                                                                  :name "apothecary dataset")))))
+            (mapc #'sb-thread:join-thread workers))))
+    (%make-dataset :words w :huge (%advise-huge w)))))
+
+(defun dataset-free (dataset)
+  (modus:free-static-vector (dataset-words dataset))
+  (setf (dataset-words dataset) (words 0)))
+)
+
 
 #+sbcl
 (progn
@@ -89,13 +138,18 @@
   "Allocate and fill the full Dataset for CACHE using THREADS threads."
   (let* ((bytes (* 64 +dataset-items+))
          (sap (%mmap bytes))
-         (huge (%madvise-huge sap bytes))
          (per (ceiling +dataset-items+ threads)))
     (flet ((fill-range (start end)
-             (let ((buf (words 8)))
-               (loop for item from start below end
+             ;; typed: an untyped BUF read each word >= 2^62 as a fresh bignum, and 14
+             ;; threads consing that made stop-the-world GC the whole build (minutes, not
+             ;; seconds)
+             (let ((buf (words 8)) (sap sap))
+               (declare (type words buf) (type sb-sys:system-area-pointer sap)
+                        (type fixnum start end) (optimize speed (safety 0)))
+               (loop for item of-type fixnum from start below end
                      do (dataset-item cache item buf 0)
                         (let ((base (* 64 item)))
+                          (declare (type fixnum base))
                           (dotimes (q 8)
                             (setf (sb-sys:sap-ref-64 sap (+ base (* 8 q))) (aref buf q))))))))
       (let ((workers (loop for k below threads
@@ -106,7 +160,9 @@
                                        (sb-thread:make-thread (lambda () (fill-range s e))
                                                               :name "apothecary dataset")))))
         (mapc #'sb-thread:join-thread workers)))
-    (%make-dataset :sap sap :bytes bytes :huge huge)))
+    ;; advised AFTER the fill: advised first, every fault compacted synchronously
+    ;; (THP defrag=madvise) and the fill threads lived in the kernel
+    (%make-dataset :sap sap :bytes bytes :huge (%madvise-huge sap bytes))))
 
 (defun dataset-free (dataset)
   (sb-alien:alien-funcall

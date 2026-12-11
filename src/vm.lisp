@@ -32,6 +32,22 @@
 
 (defmacro op (name) (position name *ops*))
 
+(defmacro kind-case (kind &body clauses)
+  "CASE on an instruction kind (position in *FREQUENCIES*) with the kinds named:
+a fixnum dispatch where an ECASE on the names was a chain of EQ tests."
+  `(case ,kind
+     ,@(loop for (name . body) in clauses
+             collect `(,(or (position name *frequencies* :key #'car)
+                            (error "unknown instruction kind ~s" name))
+                       ,@body))))
+
+(defparameter *opcode-kinds*
+  (let ((v (make-array 256 :element-type 'fixnum)) (i 0))
+    (loop for e in *frequencies* for k from 0
+          do (loop repeat (second e) do (setf (aref v i) k) (incf i)))
+    v)
+  "Instruction kind (position in *FREQUENCIES*) of each opcode byte.")
+
 (defparameter *opcode-table*
   (let ((v (make-array 256)) (i 0))
     (loop for (name n) in *frequencies*
@@ -91,9 +107,9 @@
   (let ((p (vm-prog vm)) (fl (vm-fl vm))
         (usage (make-array 8 :element-type 'fixnum :initial-element -1))
         (ops (vm-op vm)) (dsts (vm-dst vm)) (srcs (vm-src vm)) (imms (vm-imm vm))
-        (masks (vm-mask vm)) (auxs (vm-aux vm)) (table *opcode-table*))
-    (declare (type words p imms) (type f64s fl) (type fixnums usage ops dsts srcs masks auxs)
-             (type simple-vector table) (dynamic-extent usage))
+        (masks (vm-mask vm)) (auxs (vm-aux vm)) (kinds *opcode-kinds*))
+    (declare (type words p imms) (type f64s fl) (type fixnums usage ops dsts srcs masks auxs kinds)
+             (dynamic-extent usage))
     (dotimes (i 8)
       (setf (aref fl (+ 16 i)) (u64->d (small-positive-float-bits (aref p i)))))
     (setf (vm-ma vm) (logand (aref p 8) +cache-line-align-mask+)
@@ -112,9 +128,9 @@
              (imm32 (ldb (byte 32 32) w))
              (simm (sext32 imm32))
              (mem-mask (if (zerop (ldb (byte 2 0) mod)) +l2-mask+ +l1-mask+))
-             (name (svref table opcode))
+             (kind (aref kinds opcode))
              (o 0) (d dst) (s src) (imm 0) (mask 0) (aux 0))
-        (declare (type u64 w simm imm) (type fixnum opcode dst src mod o d s mask aux)
+        (declare (type u64 w simm imm) (type fixnum opcode kind dst src mod o d s mask aux)
                  (type (unsigned-byte 32) imm32))
         (macrolet ((mem-op (opname)
                      `(setf o (op ,opname) imm simm
@@ -126,7 +142,7 @@
                                  (setf o (op ,r-op))
                                  (setf o (op ,i-op) imm ,imm-form))
                              (setf (aref usage dst) i))))
-          (ecase name
+          (kind-case kind
             (:iadd-rs (setf o (op :iadd-rs) aux (ldb (byte 2 2) mod)
                             imm (if (= dst +register-needs-displacement+) simm 0)
                             (aref usage dst) i))
@@ -194,11 +210,12 @@
          (em0 (vm-emask0 vm)) (em1 (vm-emask1 vm))
          (dataset (vm-dataset vm))
          #+sbcl (dataset-sap (if dataset (dataset-sap dataset) (sb-sys:int-sap 0)))
+         #+modus (dataset-words (if dataset (dataset-words dataset) (words 0)))
          (cache (vm-cache vm)) (item (vm-item vm))
          (offset (vm-dataset-offset vm))
          (ma (vm-ma vm)) (mx (vm-mx vm))
          (sp-addr0 mx) (sp-addr1 ma))
-    (declare (type words sp r imms item) (type f64s fl)
+    (declare (type words sp r imms item #+modus dataset-words) (type f64s fl)
              (type fixnums ops dsts srcs masks auxs rr)
              (type fixnum rr0 rr1 rr2 rr3 offset)
              (type u64 em0 em1 ma mx sp-addr0 sp-addr1))
@@ -292,7 +309,11 @@
               #+sbcl
               (dotimes (i 8)
                 (setf (aref r i) (logxor (aref r i) (sb-sys:sap-ref-64 dataset-sap (+ addr (* 8 i))))))
-              #-sbcl (error "full Dataset mode needs SBCL")
+              #+modus
+              (let ((base (ash addr -3)))
+                (declare (type fixnum base))
+                (dotimes (i 8)
+                  (setf (aref r i) (logxor (aref r i) (aref dataset-words (+ base i))))))
               (progn
                 (dataset-item cache (ash addr -6) item 0)
                 (dotimes (i 8)
