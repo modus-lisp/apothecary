@@ -4,7 +4,9 @@
 ;;;; --to address or a rotating wallet address), and the wallet commands (`wallet`,
 ;;;; `balance`, `send`, `bump-fee`) over src/wallet.lisp.  Key generation and
 ;;;; signing are natrium's SQIsign; until natrium provides them, the commands that
-;;;; need them fail loudly.  `multisig` and `mine --pool` are not ported yet.
+;;;; need them fail loudly.  `multisig` (address / propose / sign / finalize, over
+;;;; src/multisig.lisp, with <data-dir>/pending-multisig.json) is ported; `mine --pool`
+;;;; is not.
 ;;;;
 ;;;; One deliberate difference: `node` listens only with an explicit --p2p (the
 ;;;; reference binds 0.0.0.0:<port> by default).
@@ -70,13 +72,29 @@
   "A clap error that shows the command's usage line (unexpected argument, repeat, ...)."
   (error 'cli-error :text (apply #'format nil fmt args) :code 2 :clap t :usage (command-usage)))
 
-(defun missing-required (missing)
+(defun required-usage-args (&optional (path *command-path*))
+  "The required arguments of PATH's usage line (everything after [OPTIONS])."
+  (let* ((usage (or (command-usage path) ""))
+         (p (search "[OPTIONS]" usage))
+         (prefix (format nil "scruple~{ ~a~}" path)))
+    (string-trim " " (cond (p (subseq usage (+ p 9)))
+                           ((and (>= (length usage) (length prefix)) (string= prefix usage :end2 (length prefix)))
+                            (subseq usage (length prefix)))
+                           (t "")))))
+
+(defun smart-usage (used)
+  "clap's usage once arguments were matched: the required arguments, then USED (a
+list of `--flag <VALUE>` labels in first-use order) that are not among them."
+  (let* ((req (required-usage-args))
+         (extra (remove-if (lambda (l) (search l req)) (remove-duplicates used :test #'string= :from-end t))))
+    (format nil "scruple~{ ~a~}~:[~; ~a~]~{ ~a~}" *command-path* (plusp (length req)) req extra)))
+
+(defvar *used-labels* '() "Labels of the arguments PARSE-ARGS matched, in order (for usage lines).")
+
+(defun missing-required (missing &optional (used *used-labels*))
   "clap's missing-required-arguments error. MISSING: list of \"--flag <VALUE>\" strings."
-  (let* ((usage (command-usage))
-         (usage (if usage (let ((p (search " [OPTIONS]" usage)))
-                            (if p (concatenate 'string (subseq usage 0 p) (subseq usage (+ p 10))) usage)))))
-    (error 'cli-error :code 2 :clap t :usage usage
-                      :text (format nil "the following required arguments were not provided:~{~%  ~a~}" missing))))
+  (error 'cli-error :code 2 :clap t :usage (smart-usage used)
+                    :text (format nil "the following required arguments were not provided:~{~%  ~a~}" missing)))
 
 (defun warn* (fmt &rest args)
   (format *error-output* "~?~%" fmt args)
@@ -95,41 +113,77 @@
 
 (defparameter +network-values+ "  [possible values: mainnet, testnet, devnet]")
 
-(defun parse-args (args flags)
+(defun parse-args (args flags &key values)
   "FLAGS: list of (name kind &rest aliases), kind :value, :multi or :flag.
-Returns an alist keyed by canonical name.  -h / --help print the command's help."
-  (let ((opts '()))
-    (loop while args
-          do (let* ((a (pop args))
-                    (eq (position #\= a))
-                    (name (and (> (length a) 2) (string= "--" a :end2 2) (subseq a 2 eq)))
-                    (spec (and name (find-if (lambda (f) (member name (cons (first f) (cddr f)) :test #'string=))
-                                             flags))))
-               (when (and (null eq) (member a '("-h" "--help") :test #'string=))
-                 (print-help *command-path* :short (string= a "-h"))
-                 (sb-ext:exit :code 0))
-               (unless spec
-                 (usage-fail* "unexpected argument '~a' found" (if (and name eq) (subseq a 0 eq) a)))
-               (let* ((canon (first spec))
-                      (label (flag-label canon)))
-                 (ecase (second spec)
-                   (:flag (when eq
-                            (error 'cli-error :code 2 :clap t
-                                              :usage (format nil "scruple~{ ~a~} --~a" *command-path* canon)
-                                              :text (format nil "unexpected value '~a' for '--~a' found; no more were expected"
-                                                            (subseq a (1+ eq)) canon)))
-                    (push (cons canon t) opts))
-                   ((:value :multi)
-                    (let ((v (if eq (subseq a (1+ eq)) (pop args))))
-                      (when (or (null v) (zerop (length v))
-                                (and (null eq) (> (length v) 1) (char= (char v 0) #\-)))
-                        (when (and v (null eq) (plusp (length v))) (push v args))
-                        (usage-fail "a value is required for '~a' but none was supplied~:[~;~%~a~]"
-                                    label (string= canon "network") +network-values+))
+Returns an alist keyed by canonical name.  -h / --help print the command's help.
+VALUES: alist canonical name -> :string (an empty value is a value) or a function
+of the raw value that signals clap's invalid-value error; other values must be
+non-empty (clap's PathBuf and enum parsers).  As clap does, a value is checked when
+the next known argument starts (or at the end), so an unknown argument wins over a
+bad value before it, and a bad value wins over a repeat after it."
+  (setf *used-labels* '())
+  (let ((opts '()) (pending nil))
+    (labels ((spec-of (name)
+               (and name (find-if (lambda (f) (member name (cons (first f) (cddr f)) :test #'string=)) flags)))
+             (long-name (a)
+               (and (> (length a) 2) (string= "--" a :end2 2) (subseq a 2 (position #\= a))))
+             (known-p (a)
+               (or (member a '("-h" "--help" "--") :test #'string=) (spec-of (long-name a))))
+             (label-of (spec)
+               (if (eq (second spec) :flag) (format nil "--~a" (first spec)) (flag-label (first spec))))
+             (resolve ()
+               (when pending
+                 (destructuring-bind (canon . v) pending
+                   (setf pending nil)
+                   (let ((check (cdr (assoc canon values :test #'string=))))
+                     (cond ((functionp check) (funcall check v))
+                           ((eq check :string))
+                           ((zerop (length v))
+                            (usage-fail "a value is required for '~a' but none was supplied~:[~;~%~a~]"
+                                        (flag-label canon) (string= canon "network") +network-values+))))))))
+      (loop while args
+            do (let* ((a (pop args))
+                      (eq (position #\= a))
+                      (name (long-name a))
+                      (spec (spec-of name)))
+                 (when (and (null eq) (member a '("-h" "--help") :test #'string=))
+                   (print-help *command-path* :short (string= a "-h"))
+                   (sb-ext:exit :code 0))
+                 (when (string= a "--")
+                   ;; end of options: anything after it is a positional, and there are none
+                   (resolve)
+                   (when args (usage-fail* "unexpected argument '~a' found" (first args)))
+                   (return))
+                 (unless spec
+                   (error 'cli-error :code 2 :clap t
+                                     :text (format nil "unexpected argument '~a' found" (if (and name eq) (subseq a 0 eq) a))
+                                     :usage (if (and name *used-labels*) (smart-usage (reverse *used-labels*)) (command-usage))))
+                 (resolve)
+                 (let* ((canon (first spec))
+                        (label (flag-label canon)))
+                   (ecase (second spec)
+                     (:flag (when eq
+                              (error 'cli-error :code 2 :clap t
+                                                :usage (smart-usage (reverse (cons (format nil "--~a" canon) *used-labels*)))
+                                                :text (format nil "unexpected value '~a' for '--~a' found; no more were expected"
+                                                              (subseq a (1+ eq)) canon)))
+                      (push (cons canon t) opts))
+                     ((:value :multi)
                       (when (and (eq (second spec) :value) (assoc canon opts :test #'string=))
                         (usage-fail* "the argument '~a' cannot be used multiple times" label))
-                      (push (cons canon v) opts)))))))
-    (nreverse opts)))
+                      (let ((v (if eq (subseq a (1+ eq)) (pop args))))
+                        (cond ((and (null eq) (or (null v) (zerop (length v)) (known-p v)))
+                               (usage-fail "a value is required for '~a' but none was supplied~:[~;~%~a~]"
+                                           label (string= canon "network") +network-values+))
+                              ((and (null eq) (> (length v) 1) (char= (char v 0) #\-))
+                               (usage-fail* "unexpected argument '~a' found"
+                                            (let ((n (long-name v))) (if n (subseq v 0 (+ 2 (length n))) v)))))
+                        (setf pending (cons canon v))
+                        (push (cons canon v) opts))))
+                   (push (label-of spec) *used-labels*))))
+      (resolve)
+      (setf *used-labels* (reverse *used-labels*))
+      (values (nreverse opts) *used-labels*))))
 
 (defun opt (opts name) (cdr (assoc name opts :test #'string=)))
 (defun opts (opts name) (loop for (k . v) in opts when (string= k name) collect v))
@@ -895,6 +949,8 @@ stderr, exit 2), unknown subcommand."
   (let ((*command-path* path))
     (cond ((null sub) (print-help path :stream *error-output*) (sb-ext:exit :code 2 :abort t))
           ((member sub '("-h" "--help") :test #'string=) (print-help path :short (string= sub "-h")))
+          ((and (> (length sub) 1) (char= (char sub 0) #\-))
+           (usage-fail* "unexpected argument '~a' found" (subseq sub 0 (or (position #\= sub) (length sub)))))
           ((string= sub "help")
            (if (null rest)
                (print-help path)
@@ -1463,6 +1519,310 @@ else a newly derived one."
           (ignore-errors (apothecary.rpc::stop-rpc srv))
           (stop-node node))))))
 
+;;; --- multisig (main.rs Commands::Multisig, PendingMultisigStore) -----------------------
+
+(defun rust-parse-int (s &key signed)
+  "Rust's i64 / u64 from_str: (values n NIL) or (values NIL ParseIntError text)."
+  (let* ((neg (and signed (plusp (length s)) (char= (char s 0) #\-)))
+         (digits (if (and (plusp (length s)) (or (char= (char s 0) #\+) neg)) (subseq s 1) s)))
+    (cond ((zerop (length s)) (values nil "cannot parse integer from empty string"))
+          ((or (zerop (length digits)) (notevery (lambda (c) (char<= #\0 c #\9)) digits))
+           (values nil "invalid digit found in string"))
+          (t (let ((n (* (if neg -1 1) (parse-integer digits))))
+               (cond ((and signed (> n (1- (expt 2 63)))) (values nil "number too large to fit in target type"))
+                     ((and signed (< n (- (expt 2 63)))) (values nil "number too small to fit in target type"))
+                     ((and (not signed) (> n w::+u64-max+)) (values nil "number too large to fit in target type"))
+                     (t (values n nil))))))))
+
+(defun clap-u8 (canon)
+  "value_parser!(u8): an i64, then the range 0..=255."
+  (lambda (v)
+    (multiple-value-bind (n err) (rust-parse-int v :signed t)
+      (cond (err (usage-fail "invalid value '~a' for '~a': ~a" v (flag-label canon) err))
+            ((not (<= 0 n 255)) (usage-fail "invalid value '~a' for '~a': ~d is not in 0..=255" v (flag-label canon) n))
+            (t n)))))
+
+(defun clap-u64 (canon)
+  (lambda (v)
+    (multiple-value-bind (n err) (rust-parse-int v)
+      (if err (usage-fail "invalid value '~a' for '~a': ~a" v (flag-label canon) err) n))))
+
+(defun check-network (v)
+  (if (zerop (length v))
+      (usage-fail "a value is required for '--network <NETWORK>' but none was supplied~%~a" +network-values+)
+      (parse-network v)))
+
+(defun require-args (o specs)
+  "clap's missing-required check: SPECS is a list of (canonical-name label)."
+  (let ((missing (loop for (name label) in specs unless (assoc name o :test #'string=) collect label)))
+    (when missing (missing-required missing))))
+
+;;; <data-dir>/pending-multisig.json: vault outpoints reserved by proposals and broadcasts
+
+(defparameter +pending-multisig-filename+ "pending-multisig.json")
+
+(defun path-join (dir name)
+  "Path::join for a relative NAME."
+  (cond ((zerop (length dir)) name)
+        ((char= (char dir (1- (length dir))) #\/) (concatenate 'string dir name))
+        (t (concatenate 'string dir "/" name))))
+
+(defun pending-store-path (data-dir) (path-join data-dir +pending-multisig-filename+))
+
+(w::defschema :pending-store "PendingMultisigStore"
+  ("by_vault" (:btree-map (:vec (:struct :outpoint))) ()))
+
+(defun io-text-of (e)
+  "The io::Error text inside a WalletError::Io."
+  (let ((text (w:wallet-error-text e)) (prefix "wallet I/O error: "))
+    (if (and (>= (length text) (length prefix)) (string= prefix text :end2 (length prefix)))
+        (subseq text (length prefix))
+        text)))
+
+(defun load-pending-store (data-dir)
+  "PendingMultisigStore::load: an EQUAL table vault-hash-hex -> sorted outpoint keys,
+or (values NIL error-text)."
+  (let ((path (pending-store-path data-dir)) (store (make-hash-table :test #'equal)))
+    (unless (path-exists-p path) (return-from load-pending-store store))
+    (let ((bytes (handler-case (w::read-file-string-bytes path)
+                   (w:wallet-error (e)
+                     (return-from load-pending-store (values nil (format nil "failed to read ~a: ~a" path (io-text-of e))))))))
+      (handler-case
+          (let ((a (w::json-from-bytes bytes '(:struct :pending-store))))
+            (loop for (k . ops) in (w::fget a "by_vault")
+                  do (setf (gethash k store) (mapcar #'w::alist->outpoint-key ops)))
+            store)
+        (apothecary.rpc::json-error (e)
+          (values nil (format nil "failed to parse ~a: ~a" path (apothecary.rpc::json-error-string e))))))))
+
+(defun load-pending-store! (data-dir)
+  (multiple-value-bind (store err) (load-pending-store data-dir)
+    (if err (fail "~a" err) store)))
+
+(defvar *pending-tmp-seq* 0)
+
+(defun pending-store-json (store)
+  (list :obj (cons "by_vault"
+                   (cons :obj (loop for k in (sort (loop for k being the hash-keys of store collect k) #'string<)
+                                    collect (cons k (cons :arr (mapcar #'w::outpoint-key-json (gethash k store)))))))))
+
+(defun save-pending-store (store data-dir)
+  "PendingMultisigStore::save: atomic 0600 pretty JSON.  NIL, or the error text."
+  (let* ((path (pending-store-path data-dir))
+         (slash (position #\/ path :from-end t))
+         (parent (and slash (if (zerop slash) "/" (subseq path 0 slash))))
+         (data (sb-ext:string-to-octets (w:json-string (pending-store-json store) :pretty t) :external-format :utf-8))
+         (tmp (path-join data-dir (multiple-value-bind (sec usec) (sb-ext:get-time-of-day)
+                                    (format nil ".~a.tmp.~d.~d.~d" +pending-multisig-filename+ (sb-posix:getpid)
+                                            (+ (* sec 1000000000) (* usec 1000)) (prog1 *pending-tmp-seq* (incf *pending-tmp-seq*)))))))
+    (flet ((errno-text (e) (w::io-error-text (sb-posix:syscall-errno e))))
+      (when (and parent (plusp (length parent)))
+        (handler-case (ensure-directories-exist (concatenate 'string (string-right-trim "/" parent) "/"))
+          (error (e) (return-from save-pending-store
+                       (format nil "failed to create directory ~a: ~a" parent
+                               (if (typep e 'sb-posix:syscall-error) (errno-text e) e))))))
+      (handler-case
+          (let ((fd (sb-posix:open tmp (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-excl) #o600)))
+            (unwind-protect
+                 (let ((pos 0))
+                   (sb-sys:with-pinned-objects (data)
+                     (loop while (< pos (length data))
+                           do (let ((n (sb-unix:unix-write fd data pos (- (length data) pos))))
+                                (unless (and n (plusp n))
+                                  (error 'sb-posix:syscall-error :errno (sb-alien:extern-alien "errno" sb-alien:int)
+                                                                 :name "write"))
+                                (incf pos n))))
+                   (sb-posix:fsync fd))
+              (sb-posix:close fd)))
+        (sb-posix:syscall-error (e)
+          (ignore-errors (sb-posix:unlink tmp))
+          (return-from save-pending-store (format nil "failed to write ~a: ~a" path (errno-text e)))))
+      (handler-case (progn (sb-posix:rename tmp path) nil)
+        (sb-posix:syscall-error (e)
+          (ignore-errors (sb-posix:unlink tmp))
+          (format nil "failed to replace ~a: ~a" path (errno-text e)))))))
+
+(defun pending-reconcile-vault (store vault-hex live)
+  "Drop VAULT-HEX's tracked outpoints that are no longer live UTXOs; T if any changed."
+  (multiple-value-bind (entries present) (gethash vault-hex store)
+    (when present
+      (let ((kept (remove-if-not (lambda (k) (gethash k live)) entries)))
+        (if kept (setf (gethash vault-hex store) kept) (remhash vault-hex store))
+        (/= (length kept) (length entries))))))
+
+(defun pending-record (store vault-hex keys)
+  (let ((entry (gethash vault-hex store)))
+    (dolist (k keys) (unless (member k entry) (setf entry (append entry (list k)))))
+    (setf (gethash vault-hex store) (sort entry #'<))))
+
+;;; the commands
+
+(defparameter +multisig-address-flags+ '(("network" :value) ("threshold" :value) ("pubkey" :multi)))
+
+(defun cmd-multisig-address (args)
+  (let ((o (parse-args args +multisig-address-flags+
+                       :values `(("network" . ,#'check-network) ("threshold" . ,(clap-u8 "threshold"))
+                                 ("pubkey" . :string)))))
+    (require-args o '(("threshold" "--threshold <THRESHOLD>") ("pubkey" "--pubkey <PUBKEYS>")))
+    (let* ((network (parse-network (opt o "network")))
+           (d (with-wallet-errors (w:descriptor-from-hex (funcall (clap-u8 "threshold") (opt o "threshold"))
+                                                         (opts o "pubkey")))))
+      (format t "~a~%" (if network
+                           (w:format-address-bech32m network +addr-version-v2+ (w:descriptor-addr-hash d))
+                           (w:descriptor-address d))))))
+
+(defun cmd-multisig-propose (args)
+  (let* ((o (parse-args args (append +client-flags+
+                                     '(("threshold" :value) ("pubkey" :multi) ("to" :value) ("amount" :value)
+                                       ("send-max" :flag) ("fee-rate" :value) ("fee" :value) ("out" :value)
+                                       ("coin" :multi) ("exclude" :multi) ("ignore-pending" :flag)))
+                        :values `(("network" . ,#'check-network) ("threshold" . ,(clap-u8 "threshold"))
+                                  ("fee-rate" . ,(clap-u64 "fee-rate"))
+                                  ("rpc" . :string) ("cookie" . :string) ("pubkey" . :string) ("to" . :string)
+                                  ("amount" . :string) ("fee" . :string) ("coin" . :string) ("exclude" . :string)))))
+    (require-args o '(("threshold" "--threshold <THRESHOLD>") ("pubkey" "--pubkey <PUBKEYS>") ("to" "--to <TO>")
+                      ("out" "--out <OUT>")))
+    (let* ((network (parse-network (opt o "network")))
+           (threshold (funcall (clap-u8 "threshold") (opt o "threshold")))
+           (pubkeys (opts o "pubkey"))
+           (fee-rate (if (opt o "fee-rate") (funcall (clap-u64 "fee-rate") (opt o "fee-rate")) w:+min-relay-fee-per-byte+))
+           (data-dir (or (opt o "data-dir") "./data"))
+           (out (opt o "out"))
+           (amount (opt o "amount"))
+           (send-max (opt o "send-max"))
+           (rpc (resolve-client-rpc-addr (opt o "rpc") network))
+           (cookie (resolve-rpc-auth (opt o "cookie") data-dir))
+           (detected (or network (rpc-detect-network rpc cookie)))
+           (desc (with-wallet-errors (w:descriptor-from-hex threshold pubkeys)))
+           (ms-hash (with-wallet-errors (w:descriptor-addr-hash desc)))
+           (ms-hex (hex-string ms-hash))
+           (ms-addr (with-wallet-errors (w:descriptor-address desc))))
+      (multiple-value-bind (rver rhash) (parse-recipient-checked (opt o "to") detected)
+        (when (and send-max amount) (fail "cannot combine --send-max with --amount"))
+        (let* ((amount-grains (unless send-max
+                                (let ((g (parse-scruples (or amount (fail "specify --amount <XSL> or --send-max")))))
+                                  (when (zerop g) (fail "amount must be greater than zero"))
+                                  g)))
+               (_ (when (< fee-rate w:+min-relay-fee-per-byte+)
+                    (fail "--fee-rate must be >= ~d grain/byte" w:+min-relay-fee-per-byte+)))
+               (fee-override (and (opt o "fee") (parse-scruples (opt o "fee"))))
+               (explicit (let ((seen '()))
+                           (dolist (raw (opts o "coin") (nreverse seen))
+                             (pushnew (parse-outpoint-arg raw) seen))))
+               (excluded (let ((h (make-hash-table)))
+                           (dolist (raw (opts o "exclude") h) (setf (gethash (parse-outpoint-arg raw) h) t))))
+               (list (mapcar #'spendable-from-json
+                             (cdr (call-rpc! rpc "utxos" (apothecary.rpc::obj "addr_hashes" (list :arr ms-hex)) cookie))))
+               (live (live-utxo-table list))
+               (store (load-pending-store! data-dir))
+               (store-path (pending-store-path data-dir))
+               (tracked (progn
+                          (when (pending-reconcile-vault store ms-hex live) (save-pending-store store data-dir))
+                          (if (opt o "ignore-pending") '() (gethash ms-hex store))))
+               (skipped-count 0) (skipped-grains 0))
+          (declare (ignore _))
+          (let ((pool
+                  (if explicit
+                      (let ((by-op (make-hash-table)))
+                        (dolist (s list) (setf (gethash (first s) by-op) s))
+                        (loop for k in explicit
+                              collect (let ((item (gethash k by-op)))
+                                        (unless item (fail "selected vault coin ~a not found" (w::op-string k)))
+                                        (remhash k by-op)
+                                        (unless (third item) (fail "selected vault coin ~a is immature" (w::op-string k)))
+                                        (unless (= (output-addr-version (utxo-output (second item))) +addr-version-v2+)
+                                          (fail "selected coin ~a is not a multisig output" (w::op-string k)))
+                                        (cons k (second item)))))
+                      (loop for (k u mature) in list
+                            when (and mature (= (output-addr-version (utxo-output u)) +addr-version-v2+)
+                                      (not (gethash k excluded))
+                                      (or (not (member k tracked))
+                                          (progn (incf skipped-count)
+                                                 (setf skipped-grains (min w::+u64-max+ (+ skipped-grains (output-amount (utxo-output u)))))
+                                                 nil)))
+                              collect (cons k u)))))
+            (multiple-value-bind (partial preview)
+                (handler-case (w:propose-with-fee-rate desc pool rver rhash amount-grains fee-rate fee-override (and explicit t))
+                  (w:wallet-error (e)
+                    (if (plusp skipped-count)
+                        (fail "~a (~d grains across ~d UTXO(s) reserved in ~a; pass --ignore-pending if an earlier proposal was abandoned)"
+                              (w:wallet-error-text e) skipped-grains skipped-count store-path)
+                        (fail "~a" (w:wallet-error-text e)))))
+              (when (plusp (w:preview-change-absorbed-as-fee preview))
+                (warn* "[warn] sub-dust change (~d grains / ~a~a ~a) was absorbed into the miner fee (total fee = ~d grains)"
+                       (w:preview-change-absorbed-as-fee preview) +symbol+
+                       (format-scruples (w:preview-change-absorbed-as-fee preview)) +ticker+ (w:preview-fee preview)))
+              (with-wallet-errors (w:save-partial-tx partial out))
+              (let ((inputs (w:ptx-inputs partial)))
+                (pending-record store ms-hex inputs)
+                (let ((err (save-pending-store store data-dir))) (when err (fail "~a" err)))
+                (format t "Proposed ~d-of-~d multisig PartialTx to ~a:~%" threshold (length pubkeys) out)
+                (format t "  vault:   ~a~%" ms-addr)
+                (format t "  txid:    ~a~%" (hex-string (w:ptx-txid partial)))
+                (format t "  amount:  ~a~a ~a (~d grains)~%" +symbol+ (format-scruples (w:preview-send-amount preview))
+                        +ticker+ (w:preview-send-amount preview))
+                (format t "  fee:     ~a~a ~a (~d grains, ~d bytes, ~a gr/B)~%" +symbol+
+                        (format-scruples (w:preview-fee preview)) +ticker+ (w:preview-fee preview)
+                        (w:preview-exact-bytes preview) (preview-rate-string preview))
+                (format t "  inputs:  ~d~%" (length (w:ptx-spent-inputs partial)))
+                (dolist (k inputs) (format t "    - ~a~%" (w::op-string k)))
+                (format t "  outputs: ~d~%" (length (w:ptx-outputs partial)))
+                (when (plusp skipped-count)
+                  (format t "  skipped: ~d pending UTXO(s) tracked in ~a~%" skipped-count store-path))))))))))
+
+(defun cmd-multisig-sign (args)
+  ;; Read-only on the wallet: no wallet lock, so cosigning can run beside other tools.
+  (let ((o (parse-args args '(("in" :value) ("wallet" :value) ("passphrase" :value) ("out" :value))
+                       :values '(("passphrase" . :string)))))
+    (require-args o '(("in" "--in <INPUT>")))
+    (let* ((in (opt o "in"))
+           (partial (with-wallet-errors (w:load-partial-tx in)))
+           (wallet (load-existing-wallet (or (opt o "wallet") "./wallet.json") (opt o "passphrase")))
+           (added (with-wallet-errors (w:ptx-sign-with-wallet partial wallet)))
+           (out (or (opt o "out") in)))
+      (with-wallet-errors (w:save-partial-tx partial out))
+      (let ((progress (with-wallet-errors (w:ptx-signature-progress partial))))
+        (format t "Signed PartialTx (~d new signature(s) added) -> ~a:~%" added out)
+        (format t "  txid: ~a~%" (hex-string (w:ptx-txid partial)))
+        (loop for (addr have need) in progress do (format t "  ~a: ~d/~d signatures~%" addr have need))))))
+
+(defun cmd-multisig-finalize (args)
+  (let ((o (parse-args args (append '(("network" :value) ("in" :value) ("broadcast" :flag) ("fast-fluff" :flag))
+                                    +client-flags+)
+                       :values `(("network" . ,#'check-network) ("rpc" . :string) ("cookie" . :string)))))
+    (require-args o '(("in" "--in <INPUT>")))
+    (let* ((network (parse-network (opt o "network")))
+           (partial (with-wallet-errors (w:load-partial-tx (opt o "in"))))
+           (tx (with-wallet-errors (w:ptx-finalize partial)))
+           (raw (to-bytes tx))
+           (tx-hex (hex-string raw)))
+      (if (opt o "broadcast")
+          (let* ((data-dir (or (opt o "data-dir") "./data"))
+                 (rpc (resolve-client-rpc-addr (opt o "rpc") network))
+                 (cookie (resolve-rpc-auth (opt o "cookie") data-dir))
+                 (res (call-rpc! rpc "submit_tx"
+                                 (apothecary.rpc::obj "tx_hex" tx-hex "fast_fluff" (if (opt o "fast-fluff") :true :false))
+                                 cookie)))
+            (multiple-value-bind (store err) (load-pending-store data-dir)
+              (if err
+                  (warn* "[warn] failed to load pending multisig store ~a: ~a" (pending-store-path data-dir) err)
+                  (progn
+                    (dolist (i (w:ptx-spent-inputs partial))
+                      (pending-record store (hex-string (output-addr-hash (utxo-output (cdr i)))) (list (car i))))
+                    (let ((err (save-pending-store store data-dir)))
+                      (when err
+                        (warn* "[warn] failed to record pending multisig outpoints in ~a: ~a"
+                               (pending-store-path data-dir) err))))))
+            (format t "Broadcasted SQIsign multisig transaction (~d bytes):~%" (length raw))
+            (print-pretty res))
+          (print-pretty (apothecary.rpc::obj "txid" (hex-string (txid tx)) "wtxid" (hex-string (wtxid tx))
+                                             "bytes" (length raw) "tx_hex" tx-hex))))))
+
+(defun cmd-multisig (args)
+  (dispatch-group '("multisig") (first args) (rest args)
+                  '(("address" . cmd-multisig-address) ("propose" . cmd-multisig-propose)
+                    ("sign" . cmd-multisig-sign) ("finalize" . cmd-multisig-finalize))))
+
 ;;; --- dispatch -------------------------------------------------------------------------
 
 (defparameter +reference-version+ "0.0.6"
@@ -1481,9 +1841,7 @@ else a newly derived one."
 
 (defun cmd-wallet-group (args) (cmd-wallet args))
 
-(defun cmd-multisig-group (args)
-  (declare (ignore args))
-  (fail "multisig vaults are not supported by the CL node yet (MultisigVault / PartialTx are not ported)"))
+(defun cmd-multisig-group (args) (cmd-multisig args))
 
 (defun main (args)
   "Run the scruple command line on ARGS and exit like the reference."
