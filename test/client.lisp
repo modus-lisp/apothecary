@@ -74,9 +74,18 @@
        (equal (captured (lambda () (resolve-rpc-auth nil "/nonexistent-apothecary-dir")))
               '(:error 1 "failed to read RPC cookie /nonexistent-apothecary-dir/.cookie: No such file or directory (os error 2)")))
 
-;;; mine refuses what needs a wallet or a pool, before touching the network
-(check "mine without --to needs a wallet"
-       (eql 1 (second (captured (lambda () (cmd-mine '("--rpc" "127.0.0.1:1")))))))
+;;; mine refuses a pool, and takes the wallet lock before the cookie, before touching the network
+(let* ((dir (format nil "/tmp/apothecary-client-test-~d/" (sb-posix:getpid)))
+       (wallet (concatenate 'string dir "w.json")))
+  (ensure-directories-exist dir)
+  (check "mine to a wallet locks it, then needs the node's cookie"
+         (and (equal (captured (lambda () (cmd-mine (list "--rpc" "127.0.0.1:1" "--wallet" wallet
+                                                          "--data-dir" "/nonexistent-apothecary-dir"))))
+                     '(:error 1 "failed to read RPC cookie /nonexistent-apothecary-dir/.cookie: No such file or directory (os error 2)"))
+              (probe-file (concatenate 'string wallet ".lock"))
+              (not (probe-file wallet))))
+  (ignore-errors (delete-file (concatenate 'string wallet ".lock")))
+  (ignore-errors (sb-posix:rmdir dir)))
 (check "mine --pool is unsupported"
        (eql 1 (second (captured (lambda () (cmd-mine '("--pool" "ws://x" "--to" "y")))))))
 (check "--blocks conflicts with --pool"
