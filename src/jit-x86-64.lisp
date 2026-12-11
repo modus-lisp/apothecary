@@ -269,6 +269,8 @@ template, a jump fixup or the buffer's slack absorbs), patch in IMM, return the 
 ;;; several times an instruction, most of what compiling cost.  FAST-KEY must equal
 ;;; INSTRUCTION-KEY, whose keys modus's dumped templates use (test/jit-keys.lisp).
 
+;; DEFGLOBAL evaluates its value at compile time too
+(eval-when (:compile-toplevel :load-toplevel :execute)
 (defun %key-masks ()
   "A (64 x 8) fixnum table, per op: d mask, s mask, m mask, const flag, x from aux,
 x from imm, x from cbranch mask length, immediate masked when s is the zero register."
@@ -295,7 +297,7 @@ x from imm, x from cbranch mask length, immediate masked when s is the zero regi
   (let ((v (make-array 64 :element-type 'fixnum :initial-element 0)))
     (setf (aref v (integer-length +l1-mask+)) 1 (aref v (integer-length +l2-mask+)) 2
           (aref v (integer-length +l3-mask+)) 3)
-    v))
+    v)))
 
 (declaim (type (simple-array fixnum (512)) **key-masks**)
          (type (simple-array fixnum (64)) **mask-codes**))
