@@ -11,5 +11,6 @@
                        "jit-common")
                      #+(and sbcl x86-64) '("jit-x86-64")
                      #+(and modus x86-64) '("jit-templates" "jit-modus")
+                     #+(and sbcl arm64) '("a64" "jit-a64" "jit-a64-vm")
                      '("blake3")))
     (load (merge-pathnames (concatenate 'string f ".lisp") dir))))

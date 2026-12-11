@@ -14,7 +14,10 @@
                              (:file "dataset")
                              (:file "vm")
                              (:file "jit-common")
-                             (:file "jit-x86-64")
+                             (:file "jit-x86-64" :if-feature :x86-64)
+                             (:file "a64" :if-feature :arm64)
+                             (:file "jit-a64" :if-feature :arm64)
+                             (:file "jit-a64-vm" :if-feature :arm64)
                              (:file "blake3")))))
 
 (defsystem "apothecary/miner"
