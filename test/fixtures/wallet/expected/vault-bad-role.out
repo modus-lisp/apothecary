@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet JSON error: unknown variant `laptop`, expected one of `desktop`, `phone`, `offline_backup`, `other` at line 31 column 28

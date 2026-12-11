@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: corrupt multisig_vaults[0]: wallet error: invalid pubkey pool base64url: invalid base64url encoding: padding '=' is not allowed

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "encrypted": false,
+  "wallet": {
+    "master_seed_hex": "7bc7b75b51e583ebc42ce6245b8cfe165d44859d67d96e4e5f85ea1ac78394a2835d56c0a67a8b258d8779a5fc9fd7df14d847e54d0ec78693c7f6be4181f9d5",
+    "mnemonic_entropy_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "next_index": 2,
+    "next_receive_index": 2,
+    "next_change_index": 1,
+    "keys": [
+      {
+        "index": 0,
+        "address": "xsl1:88b820ebf4174b96e8163f391056272afe05e3d705f11208f84b31f52ffed0f7",
+        "addr_hash_hex": "88b820ebf4174b96e8163f391056272afe05e3d705f11208f84b31f52ffed0f7",
+        "pubkey_hex": "220fd5e0ebaf96109f461d9a39c3e1023ea63d3406714ce1cff85e406c22df7dbb1c00a3438b10e109a7e19dd106fe77dc2cdc1cc2c34f21fcc823adda04df3f2b148f7e10c5d245fcbbdc2e6b05213bb72704",
+        "secret_key_hex": "220fd5e0ebaf96109f461d9a39c3e1023ea63d3406714ce1cff85e406c22df7dbb1c00a3438b10e109a7e19dd106fe77dc2cdc1cc2c34f21fcc823adda04df3f2b148f7e10c5d245fcbbdc2e6b05213bb7270499a40613ad5d6b279524bcd77429b0ed80b6f517b40800000000000000000000000000000000000000635fabda8c23cdfe2bfc28ee274a512d9dd0d651d601000000000000000000000000000000000000003582cb74cc6d88a5889c4e2a1ba981805ec1146bd90000000000000000000000000000000000000000f7ab10e2188ea0f63a9de688c6797415a4f510836e1c2fc9ac61ac446050ecf78a5abeab94690796e01f2880c826fc15a395b1230bfc86c050c616ec2dcfcd0c"
+      }
+    ],
+    "pending_spent": [],
+    "tx_history": [],
+    "frozen_outpoints": [],
+    "labels": {}
+  }
+}

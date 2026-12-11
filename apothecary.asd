@@ -28,6 +28,7 @@
                              (:file "rpc")
                              (:file "bip39")
                              (:file "wallet")
+                             (:file "multisig")
                              (:file "client")))))
 
 (defsystem "apothecary/miner"

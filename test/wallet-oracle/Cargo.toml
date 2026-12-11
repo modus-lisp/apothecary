@@ -10,3 +10,4 @@ edition = "2021"
 [dependencies]
 scruple = { path = "../../../../scruple-mining/scruple" }
 hex = "0.4"
+serde_json = "1.0"

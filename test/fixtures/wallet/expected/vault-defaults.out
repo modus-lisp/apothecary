@@ -1,0 +1,4 @@
+exit 0
+Wallet: @W@ (type=HD, encrypted=false, keys=1, pending_outgoing_utxos=0)
+  [0] (receive) xsl1:7b093f3cab97f12b134895a3ef05e3e138beff013afd939ecc9b75a01452bb25
+--- stderr

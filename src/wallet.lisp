@@ -53,9 +53,45 @@
    #:build-and-sign-tx-coin-control #:build-and-sign-multi-recipient-tx #:build-fee-bump-tx
    #:exact-v1-tx-bytes #:*unsigned-hook*
    ;; constants
-   #:+default-gap-limit+ #:+max-unused-skip+ #:+dust-floor+ #:+min-relay-fee-per-byte+))
+   #:+default-gap-limit+ #:+max-unused-skip+ #:+dust-floor+ #:+min-relay-fee-per-byte+
+   ;; multisig (multisig.lisp)
+   #:+default-vault-pool-size+ #:+default-backup-reserve-total+ #:+max-vault-pool-size+
+   #:+default-vault-gap-limit+ #:+vault-backup-format-v1+
+   #:base64url-encode #:base64url-decode-strict #:sanitize-label #:vault-security-code #:role-display-name
+   #:derive-multisig-child-seed #:derive-multisig-keypair #:derive-multisig-pubkey #:derive-multisig-pubkey-pool
+   #:*keygen-threads*
+   #:multisig-descriptor #:make-multisig-descriptor #:descriptor-from-hex #:descriptor-threshold
+   #:descriptor-pubkeys #:descriptor-validate #:descriptor-addr-hash #:descriptor-address
+   #:descriptor-auth-encoded-len
+   #:pack-pubkey-pool-b64 #:unpack-pubkey-pool-b64
+   #:multisig-cosigner #:cosigner-label #:cosigner-role #:cosigner-pubkey-hex #:cosigner-pubkey-pool-b64
+   #:cosigner-backup-reserve-b64 #:cosigner-pubkey-bytes #:cosigner-pubkey-pool #:cosigner-backup-reserve
+   #:cosigner-pool-size #:cosigner-reserve-size #:cosigner-pubkey-at
+   #:multisig-vault #:vault-id #:vault-name #:vault-threshold #:vault-cosigners #:vault-created-at
+   #:vault-account #:vault-next-receive-index #:vault-next-change-index
+   #:make-vault #:make-vault-with-pools #:validate-vault #:vault-json #:vault-pool-size #:vault-rotating-p
+   #:vault-backup-reserve-size #:vault-descriptor #:vault-descriptor-at #:vault-addr-hash #:vault-addr-hash-at
+   #:vault-address-bech32m-at #:vault-address-legacy-at #:vault-security-code-for #:vault-scan-window-end
+   #:vault-all-descriptors-up-to #:vault-next-unused-receive-index #:vault-next-unused-change-index
+   #:vault-find-address-index #:vault-extend-pool
+   #:wallet-derive-multisig-pubkey-pool #:ensure-primary-cosigner-key #:upsert-multisig-vault
+   #:remove-multisig-vault
+   #:compute-vault-backup-checksum #:vault-backup-config #:vault-backup-from-vault #:vault-backup-json-string
+   #:vault-backup-from-json #:vault-backup-validated-vault #:save-vault-backup #:load-vault-backup
+   #:backup-format #:backup-network #:backup-vault #:backup-security-code #:backup-checksum-hex
+   #:recover-vault-from-mnemonics
+   #:partial-sig #:psig-addr-hash-hex #:psig-pubkey-hex #:psig-sig-hex
+   #:partial-tx #:ptx-spent-inputs #:ptx-outputs #:ptx-descriptors #:ptx-signatures #:ptx-inputs
+   #:ptx-spent-utxos #:ptx-unsigned-tx #:ptx-txid #:ptx-validate #:ptx-sighash #:new-partial-tx
+   #:propose-partial-tx #:propose-with-fee-rate #:propose-multi-with-fee-rate
+   #:ptx-sign-with-wallet #:ptx-sign-with-ephemeral-mnemonic #:ptx-merge-signatures
+   #:ptx-signature-progress #:ptx-finalize #:save-partial-tx #:load-partial-tx #:partial-tx-from-json
+   #:partial-tx-json #:json-string))
 
 (in-package #:apothecary.wallet)
+
+;; defined in multisig.lisp, which builds on this file
+(declaim (ftype function alist->vault vault-json validate-vault))
 
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
 (defun make-octets (n) (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
@@ -286,8 +322,18 @@ the rare internal rejections up to 4 times."
 (defvar *schemas* (make-hash-table))
 
 (defmacro defschema (name rust-name &rest fields)
-  "FIELDS: (json-name type &optional (default :required)).  Option types default to NIL."
-  `(setf (gethash ',name *schemas*) (list ,rust-name ',fields)))
+  "FIELDS: (json-name type &optional (default :required)).  Option types default to NIL.
+A leading :DENY-UNKNOWN-FIELDS makes unknown fields an error (#[serde(deny_unknown_fields)])."
+  (let ((deny (eq (first fields) :deny-unknown-fields)))
+    `(setf (gethash ',name *schemas*) (list ,rust-name ',(if deny (rest fields) fields) ,deny))))
+
+(defun serde-one-of (names)
+  "serde's OneOf: `a`, `a` or `b`, one of `a`, `b`, `c`."
+  (case (length names)
+    (0 "there are no fields")
+    (1 (format nil "`~a`" (first names)))
+    (2 (format nil "`~a` or `~a`" (first names) (second names)))
+    (t (format nil "one of ~{`~a`~^, ~}" names))))
 
 (defun field-default (field)
   (destructuring-bind (name type &optional (default :required)) field
@@ -301,14 +347,17 @@ the rare internal rejections up to 4 times."
     (:empty-table (make-hash-table :test #'equal))
     (t spec)))
 
-(defun struct-visit-map (p rust-name fields)
+(defun struct-visit-map (p rust-name fields &optional deny-unknown)
   (declare (ignore rust-name))
   (let ((state (list t)) (found (make-hash-table :test #'equal)))
     (loop
       (multiple-value-bind (key present) (apothecary.rpc::map-next-key p state)
         (unless present (return))
         (let ((field (find key fields :key #'first :test #'string=)))
-          (cond ((null field) (apothecary.rpc::map-next-value p #'apothecary.rpc::ignore-value))
+          (cond ((and (null field) deny-unknown)
+                 (apothecary.rpc::jcustom (format nil "unknown field `~a`, expected ~a" key
+                                                  (serde-one-of (mapcar #'first fields)))))
+                ((null field) (apothecary.rpc::map-next-value p #'apothecary.rpc::ignore-value))
                 ((nth-value 1 (gethash key found))
                  (apothecary.rpc::jcustom (format nil "duplicate field `~a`" key)))
                 (t (setf (gethash key found)
@@ -339,14 +388,14 @@ the rare internal rejections up to 4 times."
                                     (default-value (field-default field))))))))))
 
 (defun de-struct (p name)
-  (destructuring-bind (rust-name fields) (or (gethash name *schemas*) (error "no schema ~s" name))
+  (destructuring-bind (rust-name fields deny) (or (gethash name *schemas*) (error "no schema ~s" name))
     (with-jp-fix (p)
       (let ((b (apothecary.rpc::parse-ws p)))
         (cond ((null b) (apothecary.rpc::jpeek-err p "EOF while parsing a value"))
               ((= b 123)
                (apothecary.rpc::with-recursion (p)
                  (apothecary.rpc::jeat p)
-                 (apothecary.rpc::paired (lambda () (struct-visit-map p rust-name fields))
+                 (apothecary.rpc::paired (lambda () (struct-visit-map p rust-name fields deny))
                                          (lambda () (apothecary.rpc::end-map p)))))
               ((= b 91)
                (apothecary.rpc::with-recursion (p)
@@ -355,8 +404,38 @@ the rare internal rejections up to 4 times."
                                          (lambda () (apothecary.rpc::end-seq p)))))
               (t (error (apothecary.rpc::peek-invalid-type p (format nil "struct ~a" rust-name)))))))))
 
+(defun de-hash32 (p)
+  "A serde [u8; 32]: a sequence of exactly 32 u8s."
+  (de-container p 91 "an array of length 32"
+                (lambda ()
+                  (let ((state (list t)) (out (make-octets 32)))
+                    (dotimes (i 32 out)
+                      (multiple-value-bind (v present)
+                          (apothecary.rpc::seq-next p state (lambda (p) (de-uint p 255 "u8")))
+                        (unless present
+                          (apothecary.rpc::jcustom (format nil "invalid length ~d, expected an array of length 32" i)))
+                        (setf (aref out i) v)))))))
+
+(defun de-btree-map (p elt-type)
+  "A BTreeMap<String, T>: an alist sorted by key (duplicate keys: the last wins)."
+  (de-container p 123 "a map"
+                (lambda ()
+                  (let ((state (list t)) (table (make-hash-table :test #'equal)))
+                    (loop (multiple-value-bind (k present) (apothecary.rpc::map-next-key p state)
+                            (unless present
+                              (return (sort (loop for k being the hash-keys of table using (hash-value v)
+                                                  collect (cons k v))
+                                            #'string< :key #'car)))
+                            (setf (gethash k table)
+                                  (apothecary.rpc::map-next-value p (lambda (p) (de p elt-type))))))))))
+
+(defvar *custom-types* (make-hash-table)
+  "Types with a hand-written Deserialize: NAME -> (function (p) value).")
+
 (defun de (p type)
-  (cond ((eq type :u32) (de-uint p +u32-max+ "u32"))
+  (cond ((eq type :u8) (de-uint p 255 "u8"))
+        ((eq type :u32) (de-uint p +u32-max+ "u32"))
+        ((eq type :hash32) (de-hash32 p))
         ((eq type :u64) (de-uint p +u64-max+ "u64"))
         ((eq type :bool) (de-bool p))
         ((eq type :string) (apothecary.rpc::de-string p))
@@ -366,6 +445,8 @@ the rare internal rejections up to 4 times."
              (:option (de-option p (second type)))
              ((:vec :set) (de-seq p (second type)))
              (:map (de-str-map p))
+             (:btree-map (de-btree-map p (second type)))
+             (:custom (funcall (or (gethash (second type) *custom-types*) (error "no custom type ~s" type)) p))
              (:struct (de-struct p (second type)))
              (:enum (de-enum p (second type) (third type)))))))
 
@@ -451,7 +532,7 @@ the rare internal rejections up to 4 times."
    (pending-tx-raw :initarg :pending-tx-raw :initform (make-hash-table :test #'equal) :accessor wallet-pending-tx-raw)
    (tx-statuses :initarg :tx-statuses :initform (make-hash-table :test #'equal) :accessor wallet-tx-statuses)
    (multisig-vaults :initarg :multisig-vaults :initform '() :accessor wallet-multisig-vaults
-                    :documentation "MultisigVault records as JSON values, passed through untouched.")))
+                    :documentation "MULTISIG-VAULTs (multisig.lisp), in order.")))
 
 (defun make-wallet (&rest initargs) (apply #'make-instance 'wallet initargs))
 
@@ -470,7 +551,7 @@ the rare internal rejections up to 4 times."
   ("pending_spent" (:set (:struct :outpoint)) ()) ("tx_history" (:vec (:struct :tx-history-entry)) ())
   ("frozen_outpoints" (:set (:struct :outpoint)) ()) ("labels" (:map) :empty-table)
   ("pending_tx_raw" (:map) :empty-table) ("tx_statuses" (:map) :empty-table)
-  ("multisig_vaults" (:vec :ordered-value) ()))
+  ("multisig_vaults" (:vec (:struct :multisig-vault)) ()))
 (defschema :envelope "WalletFileEnvelope"
   ("version" :u32) ("encrypted" :bool) ("kdf" (:option :string) nil)
   ("kdf_m_cost" (:option :u32) nil) ("kdf_t_cost" (:option :u32) nil) ("kdf_p_cost" (:option :u32) nil)
@@ -510,7 +591,7 @@ the rare internal rejections up to 4 times."
                        (fget a "tx_history"))
    :frozen-outpoints (key-set (mapcar #'alist->outpoint-key (fget a "frozen_outpoints")))
    :labels (fget a "labels") :pending-tx-raw (fget a "pending_tx_raw") :tx-statuses (fget a "tx_statuses")
-   :multisig-vaults (fget a "multisig_vaults")))
+   :multisig-vaults (mapcar #'alist->vault (fget a "multisig_vaults"))))
 
 (defun outpoint-key-json (k)
   (list :obj (cons "height" (ash k -64)) (cons "tx_index" (ldb (byte 32 32) k))
@@ -553,7 +634,7 @@ the rare internal rejections up to 4 times."
          (and (plusp (hash-table-count (wallet-tx-statuses w)))
               (list (cons "tx_statuses" (string-map-json (wallet-tx-statuses w)))))
          (and (wallet-multisig-vaults w)
-              (list (cons "multisig_vaults" (cons :arr (wallet-multisig-vaults w))))))))
+              (list (cons "multisig_vaults" (cons :arr (mapcar #'vault-json (wallet-multisig-vaults w)))))))))
 
 (defun wallet-to-json-string (w &key pretty) (json-string (wallet-json w) :pretty pretty))
 
@@ -686,7 +767,9 @@ master seed; NIL when the wallet stores no entropy."
         (when indices
           (let ((min-next (checked+ (reduce #'max indices) 1)))
             (when (< (wallet-next-index w) min-next) (setf (wallet-next-index w) min-next))))))
-  ;; multisig_vaults are carried through without MultisigVault::validate (not ported yet)
+  (loop for v in (wallet-multisig-vaults w) for i from 0
+        do (handler-case (validate-vault v)
+             (wallet-error (e) (wallet-fail "corrupt multisig_vaults[~d]: ~a" i (wallet-error-text e)))))
   w)
 
 (defun derive-key-at (w index)

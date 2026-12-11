@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet JSON error: invalid value: integer `300`, expected u8 at line 27 column 24

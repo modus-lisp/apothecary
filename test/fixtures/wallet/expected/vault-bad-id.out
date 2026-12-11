@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: corrupt multisig_vaults[0]: wallet error: multisig vault id "0000000000000000000000000000000000000000000000000000000000000000" does not match derived hash "e331fe9193bec86b6b5574083f7fe17d81231eadac77511744d36ec5455ad6fa"

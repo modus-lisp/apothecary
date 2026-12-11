@@ -1,0 +1,3 @@
+exit 1
+--- stderr
+error: wallet error: corrupt multisig_vaults[0]: crypto error: invalid multisig parameters: multisig pubkeys must be strictly sorted ascending without duplicates
