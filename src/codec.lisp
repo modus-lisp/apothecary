@@ -25,6 +25,14 @@
    #:decode-outpoint #:decode-output #:decode-tx-auth #:decode-transaction
    #:decode-header #:decode-block
    #:transaction-from-bytes #:block-from-bytes #:header-from-bytes
+   ;; off-chain mempool messages (types.rs TxBump / RbfShrinkProof / DoubleSpendProof)
+   #:rbf-shrink-proof #:make-rbf-shrink-proof #:shrink-proof-old-txid #:shrink-proof-auth
+   #:decode-rbf-shrink-proof #:rbf-shrink-proof-from-bytes #:rbf-shrink-proof-to-bytes
+   #:tx-bump #:make-tx-bump #:tx-bump-tx #:tx-bump-shrink-proofs
+   #:decode-tx-bump #:tx-bump-from-bytes #:tx-bump-to-bytes
+   #:double-spend-proof #:make-double-spend-proof #:dsproof-outpoint #:dsproof-original-txid
+   #:dsproof-conflicting-tx #:decode-dsproof #:dsproof-from-bytes #:dsproof-to-bytes
+   #:rbf-shrink-sighash #:+max-rbf-shrink-proofs+
    ;; identifiers
    #:txid #:wtxid #:block-hash #:merkle-root #:compute-merkle-root
    ;; helpers
@@ -404,3 +412,81 @@ first is non-canonical; the 10th byte may carry only 1 payload bit."
   (hash-domain "scruple-block-root-v1"
                (merkle-root (mapcar #'txid txs))
                (merkle-root (mapcar #'wtxid txs))))
+
+;;; --- off-chain mempool messages (types.rs) ----------------------------------
+
+(defconstant +max-rbf-shrink-proofs+ 4
+  "Maximum output-ownership shrink proofs in one TxBump (types.rs MAX_RBF_SHRINK_PROOFS).")
+
+(defun rbf-shrink-sighash (old-txid new-txid)
+  "BLAKE3(\"scruple-rbf-shrink-v1\" || old_txid || new_txid): what an RbfShrinkProof signs."
+  (hash-domain "scruple-rbf-shrink-v1" old-txid new-txid))
+
+(defclass rbf-shrink-proof ()
+  ((old-txid :initarg :old-txid :reader shrink-proof-old-txid)
+   (auth :initarg :auth :reader shrink-proof-auth))
+  (:documentation "Owner authorisation to shrink or drop an output of OLD-TXID in a fee bump."))
+
+(defun make-rbf-shrink-proof (old-txid auth)
+  (make-instance 'rbf-shrink-proof :old-txid old-txid :auth auth))
+
+(defmethod encode ((p rbf-shrink-proof) enc)
+  (write-bytes enc (shrink-proof-old-txid p))
+  (encode (shrink-proof-auth p) enc))
+
+(defun decode-rbf-shrink-proof (dec)
+  (let* ((old (read-bytes dec 32))
+         (auth (decode-tx-auth dec)))
+    (make-rbf-shrink-proof old auth)))
+
+(defclass tx-bump ()
+  ((tx :initarg :tx :reader tx-bump-tx)
+   (shrink-proofs :initarg :shrink-proofs :initform '() :reader tx-bump-shrink-proofs))
+  (:documentation "MSG_TX_BUMP payload: a replacement transaction plus shrink proofs."))
+
+(defun make-tx-bump (tx &optional shrink-proofs)
+  (make-instance 'tx-bump :tx tx :shrink-proofs shrink-proofs))
+
+(defmethod encode ((b tx-bump) enc)
+  (encode (tx-bump-tx b) enc)
+  (write-varint enc (length (tx-bump-shrink-proofs b)))
+  (dolist (p (tx-bump-shrink-proofs b)) (encode p enc)))
+
+(defun decode-tx-bump (dec)
+  (let* ((tx (decode-transaction dec))
+         (n (read-varint-max dec +max-rbf-shrink-proofs+))
+         (proofs (loop repeat n collect (decode-rbf-shrink-proof dec))))
+    (make-tx-bump tx proofs)))
+
+(defclass double-spend-proof ()
+  ((outpoint :initarg :outpoint :reader dsproof-outpoint)
+   (original-txid :initarg :original-txid :reader dsproof-original-txid)
+   (conflicting-tx :initarg :conflicting-tx :reader dsproof-conflicting-tx))
+  (:documentation "0-conf alert: CONFLICTING-TX, validly signed, also spends OUTPOINT of ORIGINAL-TXID."))
+
+(defun make-double-spend-proof (outpoint original-txid conflicting-tx)
+  (make-instance 'double-spend-proof :outpoint outpoint :original-txid original-txid
+                                     :conflicting-tx conflicting-tx))
+
+(defmethod encode ((p double-spend-proof) enc)
+  (encode (dsproof-outpoint p) enc)
+  (write-bytes enc (dsproof-original-txid p))
+  (encode (dsproof-conflicting-tx p) enc))
+
+(defun decode-dsproof (dec)
+  (let* ((op (decode-outpoint dec))
+         (orig (read-bytes dec 32))
+         (tx (decode-transaction dec)))
+    (make-double-spend-proof op orig tx)))
+
+(macrolet ((def-bytes (from to decoder)
+             `(progn
+                (defun ,from (bytes)
+                  (let* ((dec (make-decoder bytes))
+                         (x (,decoder dec)))
+                    (ensure-eof dec)
+                    x))
+                (defun ,to (object) (to-bytes object)))))
+  (def-bytes rbf-shrink-proof-from-bytes rbf-shrink-proof-to-bytes decode-rbf-shrink-proof)
+  (def-bytes tx-bump-from-bytes tx-bump-to-bytes decode-tx-bump)
+  (def-bytes dsproof-from-bytes dsproof-to-bytes decode-dsproof))

@@ -1,7 +1,7 @@
 (defsystem "apothecary"
   :description "Scruple (XSL) in Common Lisp: RandomX proof of work and consensus rules"
   :license "MIT"
-  :depends-on ("sb-rotate-byte" "natrium")
+  :depends-on ("sb-rotate-byte" "sb-posix" "sb-bsd-sockets" "sb-concurrency" "natrium" "natrium/sqisign")
   :serial t
   :components ((:module "src"
                 :serial t
@@ -15,7 +15,12 @@
                              (:file "vm")
                              (:file "jit-x86-64")
                              (:file "codec")
-                             (:file "pow")))))
+                             (:file "pow")
+                             (:file "chain")
+                             (:file "mempool")
+                             (:file "store")
+                             (:file "p2p")
+                             (:file "rpc")))))
 
 (defsystem "apothecary/miner"
   :description "Solo miner for Scruple (XSL) using apothecary's native RandomX"
