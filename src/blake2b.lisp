@@ -3,7 +3,7 @@
 (in-package #:apothecary.randomx)
 
 (declaim (type words +blake2b-iv+))
-(sb-ext:defglobal +blake2b-iv+
+(defglobal* +blake2b-iv+
   (make-array 8 :element-type 'u64
                 :initial-contents '(#x6a09e667f3bcc908 #xbb67ae8584caa73b
                                     #x3c6ef372fe94f82b #xa54ff53a5f1d36f1
