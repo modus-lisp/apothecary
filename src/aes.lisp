@@ -48,7 +48,14 @@
                   (aref tab (+ 1024 (* 256 k) x)) (%rotl32 td (* 8 k)))))))))
 
 (defmacro %tb (base k word shift)
-  `(aref +aes-tables+ (+ ,(+ base (* 256 k)) (ldb (byte 8 ,shift) ,word))))
+  ;; %TAB: the table, bound to a local by %WITH-TABLES (a global is a
+  ;; symbol-value read per lookup on some implementations)
+  `(aref %tab (+ ,(+ base (* 256 k)) (ldb (byte 8 ,shift) ,word))))
+
+(defmacro %with-tables (&body body)
+  `(let ((%tab +aes-tables+))
+     (declare (type u32-table %tab))
+     ,@body))
 
 (defmacro aesenc (s0 s1 s2 s3 k0 k1 k2 k3)
   "One AES encryption round; returns four column words."
@@ -127,6 +134,7 @@
 which is updated in place."
               (declare (type words state out) (type fixnum out-words)
                        (optimize speed (safety 0)))
+              (%with-tables
               (%with-state (,s state 0)
                 (loop for o of-type fixnum from 0 below out-words by 8
                       do (%round aesdec ,(nth 0 s) ,(nth 0 *gen1r-keys*))
@@ -134,7 +142,7 @@ which is updated in place."
                          (%round aesdec ,(nth 2 s) ,(nth 2 *gen1r-keys*))
                          (%round aesenc ,(nth 3 s) ,(nth 3 *gen1r-keys*))
                          (%store-state ,s out o))
-                (%store-state ,s state 0))
+                (%store-state ,s state 0)))
               out)
 
             (defun fill-aes-4r (state out out-words)
@@ -142,6 +150,7 @@ which is updated in place."
 (which is not modified)."
               (declare (type words state out) (type fixnum out-words)
                        (optimize speed (safety 0)))
+              (%with-tables
               (%with-state (,s state 0)
                 (loop for o of-type fixnum from 0 below out-words by 8
                       do ,@(loop for r below 4
@@ -149,13 +158,14 @@ which is updated in place."
                                           (%round aesenc ,(nth 1 s) ,(nth r *gen4r-keys*))
                                           (%round aesdec ,(nth 2 s) ,(nth (+ 4 r) *gen4r-keys*))
                                           (%round aesenc ,(nth 3 s) ,(nth (+ 4 r) *gen4r-keys*))))
-                         (%store-state ,s out o)))
+                         (%store-state ,s out o))))
               out)
 
             (defun hash-aes-1r (in in-words out)
               "AesHash1R of the first IN-WORDS u64 of IN; 8 words written to OUT."
               (declare (type words in out) (type fixnum in-words)
                        (optimize speed (safety 0)))
+              (%with-tables
               (let (,@(loop for col in s for init in *hash1r-state*
                             append (mapcar #'list col init)))
                 (declare (type u32 ,@(reduce #'append s)))
@@ -168,6 +178,6 @@ which is updated in place."
                         append (loop for c below 4
                                      collect `(%round ,(if (evenp c) 'aesenc 'aesdec)
                                                       ,(nth c s) ,xk)))
-                (%store-state ,s out 0))
+                (%store-state ,s out 0)))
               out)))))
   (def))

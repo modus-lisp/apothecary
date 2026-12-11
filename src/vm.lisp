@@ -69,15 +69,8 @@
 ;;; float bit casts
 #+sbcl (defmacro d->u64 (d) `(ldb (byte 64 0) (sb-kernel:double-float-bits ,d)))
 #+sbcl (defmacro u64->d (u) `(sb-kernel:%make-double-float (sb-c::mask-signed-field 64 ,u)))
-#+modus (defmacro d->u64 (d)
-          (let ((x (gensym)))
-            `(let ((,x ,d))
-               (logior (ash (modus-int::%float-hi32 ,x) 32) (modus-int::%float-lo32 ,x)))))
-#+modus (defmacro u64->d (u)
-          (let ((x (gensym)))
-            `(let ((,x ,u))
-               (declare (type u64 ,x))
-               (modus-int::%make-typed-float (ldb (byte 32 32) ,x) (ldb (byte 32 0) ,x) 'double-float))))
+#+modus (defmacro d->u64 (d) `(modus-int::%f64-bits ,d))
+#+modus (defmacro u64->d (u) `(modus-int::%f64-from-bits ,u))
 
 (declaim (inline small-positive-float-bits float-mask))
 (defun small-positive-float-bits (entropy)
