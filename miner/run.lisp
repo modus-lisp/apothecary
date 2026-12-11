@@ -3,8 +3,9 @@
 ;;;; needs SCRUPLE_PASSPHRASE in the environment.
 
 (require :asdf)
-(push (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*))
-      asdf:*central-registry*)
+(let ((root (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*))))
+  (push root asdf:*central-registry*)
+  (push (merge-pathnames "../natrium/" root) asdf:*central-registry*))   ; sibling checkout
 (asdf:load-system "apothecary/miner" :verbose nil)
 (in-package :apothecary.miner)
 

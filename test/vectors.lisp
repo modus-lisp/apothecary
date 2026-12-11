@@ -2,8 +2,9 @@
 ;;;; sbcl --dynamic-space-size 8GB --script test/vectors.lisp
 
 (require :asdf)
-(push (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*))
-      asdf:*central-registry*)
+(let ((root (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*))))
+  (push root asdf:*central-registry*)
+  (push (merge-pathnames "../natrium/" root) asdf:*central-registry*))   ; sibling checkout
 (asdf:load-system "apothecary" :verbose nil)
 (in-package :apothecary.randomx)
 
