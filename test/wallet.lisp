@@ -209,6 +209,94 @@
          (equal (mapcar #'w:key-index (w:wallet-keys w))
                 (sort (append (loop for i to 16 by 2 collect i) (loop for i from 1 to 13 by 2 collect i)) #'<))))
 
+;;; --- transaction building, against the reference crate (tx-cases.txt) ------------------
+;;; Each case's preview, txid and sighash must equal what the reference's Wallet produced
+;;; for the same coins (tx-expected.txt, from test/wallet-oracle).  Txid and sighash do
+;;; not cover signatures, so a stub signer serves until natrium signs.
+
+(unless (w:signing-available-p)
+  (setf (symbol-function (intern "SQISIGN-SIGN" "NATRIUM.SQISIGN"))
+        (lambda (sk msg &key rng) (declare (ignore sk msg rng))
+          (make-array 176 :element-type '(unsigned-byte 8) :initial-element 0))))
+
+(defun split-on (s ch)
+  (loop for start = 0 then (1+ end) for end = (position ch s :start start)
+        collect (subseq s start end) while end))
+
+(let* ((hashes (map 'vector (lambda (row) (unhex (third row))) *hd-a*))
+       (coins '()) (w (w:load-wallet (fixture "a.json"))) (prev nil)
+       (expected (with-open-file (s (fixture "tx-expected.txt"))
+                   (loop for line = (read-line s nil) while line
+                         collect (cons (subseq line 0 (position #\Space line)) line)))))
+  (labels ((pick (spec)
+             (mapcar (lambda (one)
+                       (destructuring-bind (h tx out) (mapcar #'parse-integer (split-on one #\:))
+                         (or (assoc (logior (ash h 64) (ash tx 32) out) coins)
+                             (error "no coin ~a" one))))
+                     (split-on spec #\,)))
+           (opt-int (s) (if (string= s "-") nil (parse-integer s)))
+           (spent-of (tx) (mapcar (lambda (op) (cdr (assoc (outpoint-key op) coins))) (tx-inputs tx)))
+           (line (name p tx extra)
+             (format nil "~a ~d ~d ~d ~d ~d ~d ~d ~a ~a ~a~a" name (w:preview-fee p) (w:preview-exact-bytes p)
+                     (w:preview-send-amount p) (w:preview-change-amount p) (w:preview-change-absorbed-as-fee p)
+                     (w:preview-input-count p) (w:preview-output-count p) (preview-rate-string p)
+                     (hex-string (txid tx)) (hex-string (sighash tx (spent-of tx))) extra))
+           (run-case (f)
+             (let ((kind (first f)) (name (second f)) (never (constantly nil)))
+               (handler-case
+                   (cond
+                     ((string= kind "single")
+                      (let* ((h (aref hashes (parse-integer (third f))))
+                             (amount (if (string= (fourth f) "max") nil (parse-integer (fourth f))))
+                             (rate (parse-integer (fifth f))) (fee (opt-int (sixth f)))
+                             (sel (if (string= (seventh f) "auto")
+                                      (w:select-coins-for-fee-rate w coins 1 h amount rate fee)
+                                      (pick (seventh f)))))
+                        (multiple-value-bind (tx p) (w:build-and-sign-tx-coin-control w sel 1 h amount rate fee never)
+                          (setf prev tx) (line name p tx ""))))
+                     ((string= kind "multi")
+                      (let ((rate (parse-integer (third f))) (fee (opt-int (fourth f)))
+                            (recips (mapcar (lambda (r) (let ((eqp (position #\= r)))
+                                                          (list 1 (aref hashes (parse-integer r :end eqp))
+                                                                (parse-integer r :start (1+ eqp)))))
+                                            (split-on (fifth f) #\,)))
+                            (explicit (if (string= (sixth f) "auto") nil (pick (sixth f)))))
+                        (multiple-value-bind (tx p) (w:build-and-sign-multi-recipient-tx w coins explicit recips rate fee never)
+                          (setf prev tx) (line name p tx ""))))
+                     ((string= kind "fit")
+                      (let ((h (aref hashes (parse-integer (third f))))
+                            (rate (parse-integer (fourth f))) (fee (opt-int (fifth f))))
+                        (multiple-value-bind (sel pv skipped) (w:select-max-fitting-coins w coins 1 h rate fee)
+                          (declare (ignore pv))
+                          (multiple-value-bind (tx p) (w:build-and-sign-tx-coin-control w sel 1 h nil rate fee never)
+                            (setf prev tx) (line name p tx (format nil " skipped=~d" skipped))))))
+                     (t
+                      (multiple-value-bind (b p) (w:build-fee-bump-tx w prev coins (parse-integer (third f)) never)
+                        (line name p (tx-bump-tx b) (format nil " proofs=~d" (length (tx-bump-shrink-proofs b)))))))
+                 (w:wallet-error (e) (format nil "~a ERR ~a" name (w:wallet-error-text e)))))))
+    (with-open-file (s (fixture "tx-cases.txt"))
+      (loop for raw = (read-line s nil) while raw
+            for f = (apothecary.rpc::rust-split-whitespace raw)
+            do (cond ((or (null f) (char= (char (first f) 0) #\#)))
+                     ((string= (first f) "coin")
+                      (destructuring-bind (h tx out amount idx) (mapcar #'parse-integer (rest f))
+                        (setf coins (append coins
+                                            (list (cons (logior (ash h 64) (ash tx 32) out)
+                                                        (make-utxo (make-array 32 :element-type '(unsigned-byte 8)
+                                                                                  :initial-element (ldb (byte 8 0) h))
+                                                                   (make-instance 'output :addr-version 1
+                                                                                          :addr-hash (aref hashes idx)
+                                                                                          :amount amount)
+                                                                   nil)))))))
+                     ((string= (first f) "reset") (setf w (w:load-wallet (fixture "a.json")) prev nil))
+                     (t (let ((got (run-case f)) (want (cdr (assoc (second f) expected :test #'string=))))
+                          (check (format nil "tx case ~a" (second f))
+                                 (or (equal got want)
+                                     (progn (format t "~&  want: ~a~%  got:  ~a~%" want got) nil)))))))))
+  (check "{:.2} rounds the binary value half to even"
+         (equal (mapcar #'format-fixed-2 '(0.125d0 0.375d0 2.5d0 0.005d0 1.005d0 0.015d0 940.4388714733543d0))
+                '("0.12" "0.38" "2.50" "0.01" "1.00" "0.01" "940.44"))))
+
 ;;; --- the sidecar lock ---------------------------------------------------------------
 
 (let ((lock (w:acquire-wallet-lock (tmp "locked.json"))))

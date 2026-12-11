@@ -1,0 +1,44 @@
+# Transaction-building cases for test/wallet.lisp, run through the reference crate by
+# test/wallet-oracle (`sqoracle tx a.json hd-a.txt tx-cases.txt > tx-expected.txt`).
+# coin HEIGHT TX OUT AMOUNT HD-INDEX   (a.json owns HD index 0 only)
+# single NAME RECIPIENT-HD AMOUNT|max FEE-RATE FEE|- COINS|auto
+# multi NAME FEE-RATE FEE|- HD=AMOUNT,... COINS|auto
+# fit NAME RECIPIENT-HD FEE-RATE FEE|-
+# bump NAME FEE-RATE          (bumps the previous case's transaction)
+# reset                       (reload a.json: forget derived change keys)
+coin 1 0 0 100000000 0
+coin 2 0 0 100000000 0
+coin 3 0 0 50000000 0
+coin 4 0 1 7000 0
+coin 5 0 0 250000 0
+coin 6 0 0 900000000 40
+coin 7 2 3 12345678 0
+single s-auto 40 150000000 1 - auto
+bump s-auto-bump 3
+reset
+single s-max 40 max 1 - auto
+bump s-max-bump 4
+reset
+single s-coin 40 99990000 2 - 3:0:0
+single s-one 41 max 1 - 1:0:0
+bump s-one-bump 2
+bump s-one-bump9 900
+single s-subdust 40 49999000 1 - 3:0:0
+reset
+single s-fee 40 10000 1 120000 5:0:0
+single s-rate 40 20000000 17 - auto
+single s-small 40 4000 1 - 4:0:1
+single s-toomuch 40 999999999 1 - auto
+single s-notowned 40 1000 1 - 6:0:0
+single s-maxcoin 40 max 3 - 7:2:3,5:0:0
+reset
+multi m-auto 1 - 40=1000000,41=2000000,42=3000000 auto
+bump m-auto-bump 2
+reset
+multi m-coin 5 - 40=30000000,41=10000000 3:0:0
+multi m-fee 1 50000 40=10000,41=10000 auto
+multi m-zero 1 - 40=0 auto
+multi m-dust 1 - 40=10 auto
+reset
+fit f-all 40 1 -
+fit f-fee 40 2 300000

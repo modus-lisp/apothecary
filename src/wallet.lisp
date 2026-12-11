@@ -1795,11 +1795,11 @@ EXPLICIT: coins to spend exclusively, or NIL.  (values tx preview)."
             ;; strategy 2: keep every output, add confirmed coins of ours
             (let* ((old-set (key-set (mapcar #'outpoint-key (tx-inputs old-tx))))
                    (allow-change (< (length (tx-outputs old-tx)) +max-standard-tx-outputs+))
-                   (extras (sort (remove-if-not (lambda (c) (and (not (gethash (car c) old-set))
+                   (extras (sort (copy-list (remove-if-not (lambda (c) (and (not (gethash (car c) old-set))
                                                                  (not (pending-p w (car c))) (not (frozen-p w (car c)))
                                                                  (= (coin-version c) +addr-version-v1+) (plusp (coin-amount c))
                                                                  (gethash (coin-hash c) key-map)))
-                                                spendable)
+                                                spendable))
                                  (if allow-change
                                      #'amount-desc<
                                      (lambda (a b) (let ((x (coin-amount a)) (y (coin-amount b)))

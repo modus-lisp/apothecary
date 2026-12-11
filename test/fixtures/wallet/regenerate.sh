@@ -15,6 +15,8 @@ tmp=$(mktemp -d)
 rm -f "$here"/*.lock
 seed=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['wallet']['master_seed_hex'])" "$here/a.json")
 [ -x "$ORACLE" ] && "$ORACLE" hd "$seed" 48 > "$here/hd-a.txt"
+# transaction-building cases through the reference crate's Wallet
+[ -x "$ORACLE" ] && "$ORACLE" tx "$here/a.json" "$here/hd-a.txt" "$here/tx-cases.txt" > "$here/tx-expected.txt"
 # expected `wallet list` output for every file in bad/: exit code, stdout, stderr
 for f in "$here"/bad/*.json; do
   n=$(basename "$f" .json)

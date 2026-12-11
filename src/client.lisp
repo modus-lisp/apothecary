@@ -1,9 +1,10 @@
 ;;;; The `scruple` command line on the CL node (the reference's main.rs): `node`,
-;;;; `genesis`, `info`, and `mine` with an explicit reward address (synchronous RPC
-;;;; `mine`, or the continuous get_block_template / submit_block solo miner of rpc.rs
-;;;; run_continuous_miner).  The wallet commands (wallet, multisig, balance, send,
-;;;; bump-fee, and mine without --to) need the wallet layer and SQIsign signing,
-;;;; which apothecary does not have yet; they fail loudly.
+;;;; `genesis`, `info`, `mine` (synchronous RPC `mine`, or the continuous
+;;;; get_block_template / submit_block solo miner of rpc.rs, paying an explicit
+;;;; --to address or a rotating wallet address), and the wallet commands (`wallet`,
+;;;; `balance`, `send`, `bump-fee`) over src/wallet.lisp.  Key generation and
+;;;; signing are natrium's SQIsign; until natrium provides them, the commands that
+;;;; need them fail loudly.  `multisig` and `mine --pool` are not ported yet.
 ;;;;
 ;;;; One deliberate difference: `node` listens only with an explicit --p2p (the
 ;;;; reference binds 0.0.0.0:<port> by default).
@@ -313,8 +314,10 @@ error-text) with the reference's texts."
 (defconstant +max-cookie-reload-retries+ 5)
 
 (defun run-continuous-miner (&key rpc cookie cookie-path reward-address threads full-mem max-blocks
-                                  (poll-interval 2) (stats-interval 5))
-  "Mine until *STOP-REQUESTED* (or MAX-BLOCKS accepted blocks).
+                                  (poll-interval 2) (stats-interval 5) on-block-found)
+  "Mine until *STOP-REQUESTED* (or MAX-BLOCKS accepted blocks).  ON-BLOCK-FOUND, when
+given, is called with (accepted-height payout-address) after each accepted block and
+returns the next payout address or NIL (it may signal CLI-ERROR).
 (values blocks-found total-hashes stale-restarts); signals CLI-ERROR on fatal errors."
   (multiple-value-bind (v h) (parse-address-any reward-address)
     (declare (ignore h))
@@ -466,7 +469,23 @@ error-text) with the reference's texts."
                                         (incf blocks-found)
                                         (warn* "[miner] FOUND BLOCK! height=~d hash=~a.. pow=~a.. payout=~a became_tip=~a (total_found=~d)"
                                                accepted-h (prefix block-hash-hex 16) (hex-string (subseq pow-hash 0 8))
-                                               reward-address (if became-tip "true" "false") blocks-found)))))))
+                                               reward-address (if became-tip "true" "false") blocks-found)
+                                        (when on-block-found
+                                          (handler-case
+                                              (let ((next (funcall on-block-found accepted-h reward-address)))
+                                                (when next
+                                                  (unless (parse-address-any next)
+                                                    (setf fatal (format nil "invalid rotated payout address ~a: ~a"
+                                                                        (apothecary.rpc::rust-debug-str next)
+                                                                        (nth-value 1 (parse-address-any next))))
+                                                    (return))
+                                                  (unless (string= next reward-address)
+                                                    (warn* "[miner] rotated next payout address -> ~a" next))
+                                                  (setf reward-address next)))
+                                            (cli-error (c)
+                                              (setf fatal (format nil "failed to rotate mining payout address after block #~d: ~a"
+                                                                  accepted-h (cli-error-text c)))
+                                              (return))))))))))
                            ((car stale) (incf stale-restarts)))))))))
           (setf (car done) t)
           (sb-thread:join-thread stats-thread :default nil)
@@ -482,41 +501,6 @@ error-text) with the reference's texts."
   (append +client-flags+
           '(("wallet" :value) ("passphrase" :value) ("to" :value "address") ("blocks" :value)
             ("continuous" :flag) ("pool" :value) ("worker" :value) ("threads" :value) ("full-mem" :flag))))
-
-(defun cmd-mine (args)
-  (let* ((o (parse-args args +mine-flags+))
-         (network (parse-network (opt o "network")))
-         (blocks (let ((b (opt o "blocks"))) (and b (parse-uint b "--blocks <BLOCKS>"))))
-         (threads (let ((x (opt o "threads"))) (if x (parse-uint x "--threads <THREADS>") 1)))
-         (full-mem (and (opt o "full-mem") t))
-         (to (opt o "to")))
-    (when (and (opt o "pool") blocks)
-      (usage-fail "the argument '--blocks <BLOCKS>' cannot be used with '--pool <POOL>'"))
-    (when (opt o "pool")
-      (fail "--pool mining is not supported by the CL node yet (needs the scruple-pool-v1 WebSocket client)"))
-    (unless to
-      (fail "mining to a wallet is not supported by the CL node yet (needs the wallet layer and SQIsign signing); pass --to <address>"))
-    (let ((rpc (resolve-client-rpc-addr (opt o "rpc") network)))
-      (multiple-value-bind (token cookie-path) (resolve-rpc-auth (opt o "cookie") (or (opt o "data-dir") "./data"))
-        (parse-recipient-checked to (or network (rpc-detect-network rpc token)))
-        (let ((thread-count (max 1 threads)))
-          (if (opt o "continuous")
-              (progn
-                (install-stop-handlers)
-                (multiple-value-bind (found hashes stale)
-                    (run-continuous-miner :rpc rpc :cookie token :cookie-path cookie-path
-                                          :reward-address to :threads thread-count :full-mem full-mem
-                                          :max-blocks blocks)
-                  (print-pretty (apothecary.rpc::obj "blocks_found" found "total_hashes" hashes
-                                                     "stale_restarts" stale))))
-              (let ((target-blocks (or blocks 1)))
-                (warn* "[mine] requesting synchronous RPC mine (blocks=~d, threads=~d); tip: on mainnet/testnet prefer `scruple mine --continuous` for live H/s, 2s stale-tip cancellation, and Ctrl-C shutdown"
-                       target-blocks thread-count)
-                (print-pretty
-                 (call-rpc! rpc "mine" (apothecary.rpc::obj "address" to "blocks" target-blocks
-                                                            "threads" thread-count
-                                                            "full_mem" (apothecary.rpc::jbool full-mem))
-                            token :timeout nil)))))))))
 
 ;;; --- wallet plumbing (main.rs helpers) ------------------------------------------------
 
@@ -904,6 +888,446 @@ Options:
               (format t "pending:   ~a~a ~a (~d grains locked in unconfirmed outgoing tx)~%"
                       +symbol+ (format-scruples pending) +ticker+ pending))))))))
 
+;;; --- send / bump-fee ---------------------------------------------------------------------
+
+(defun parse-scruples (input)
+  "parse_scruples: an exact decimal XSL amount -> grains, or fail with the reference's text."
+  (let* ((s (apothecary.rpc::rust-trim input))
+         (dot (position #\. s))
+         (int (if dot (subseq s 0 dot) s))
+         (frac (if dot (subseq s (1+ dot)) ""))
+         (q (apothecary.rpc::rust-debug-str input)))
+    (flet ((digits-p (p) (every (lambda (c) (char<= #\0 c #\9)) p)))
+      (when (or (and (zerop (length int)) (zerop (length frac))) (not (digits-p int)) (not (digits-p frac)))
+        (fail "invalid amount ~a: expected a plain decimal XSL value like 0.5" q))
+      (when (> (length frac) 8)
+        (fail "invalid amount ~a: at most 8 decimal places (1 grain = 0.00000001 XSL)" q))
+      (let* ((whole (if (zerop (length int)) 0 (parse-integer int)))
+             (f (parse-integer (concatenate 'string frac (make-string (- 8 (length frac)) :initial-element #\0))))
+             (g (+ (* whole +grains-per-scruple+) f)))
+        (when (or (> whole w::+u64-max+) (> g w::+u64-max+)) (fail "invalid amount ~a: too large" q))
+        g))))
+
+(defun split-colon (s)
+  (loop for start = 0 then (1+ end)
+        for end = (position #\: s :start start)
+        collect (subseq s start end)
+        while end))
+
+(defun parse-outpoint-arg (input)
+  "parse_outpoint_arg: `<height>:<tx_index>:<out_index>` -> outpoint key."
+  (let* ((s (apothecary.rpc::rust-trim input))
+         (q (apothecary.rpc::rust-debug-str input))
+         (parts (split-colon s)))
+    (unless (= (length parts) 3) (fail "invalid outpoint ~a: expected <height>:<tx>:<out>" q))
+    (flet ((num (str max what)
+             (let ((n (and (plusp (length str))
+                           (let ((d (if (char= (char str 0) #\+) (subseq str 1) str)))
+                             (and (plusp (length d)) (every (lambda (c) (char<= #\0 c #\9)) d)))
+                           (parse-integer str))))
+               (unless (and n (<= n max)) (fail "invalid outpoint ~a in ~a" what q))
+               n)))
+      (let ((h (num (first parts) w::+u64-max+ "height"))
+            (tx (num (second parts) #xFFFFFFFF "tx_index"))
+            (out (num (third parts) #xFFFFFFFF "out_index")))
+        (logior (ash h 64) (ash tx 32) out)))))
+
+(defun format-fixed-2 (x)
+  "Rust `{:.2}` of an f64: the exact binary value rounded half-to-even at 2 places."
+  (let* ((r (rational x))
+         (neg (minusp r))
+         (n (round (* (abs r) 100))))   ; CL ROUND is half-to-even on exact rationals
+    (multiple-value-bind (q m) (floor n 100)
+      (format nil "~:[~;-~]~d.~2,'0d" (and neg (plusp n)) q m))))
+
+(defun preview-rate-string (p)
+  (format-fixed-2 (/ (coerce (w:preview-fee p) 'double-float)
+                     (coerce (w:preview-exact-bytes p) 'double-float))))
+
+(defun rpc-is-addr-used (rpc cookie hash)
+  "rpc_is_addr_used: seen_addresses, then utxos, then address_history (errors read as unused)."
+  (multiple-value-bind (seen supported)
+      (handler-case (rpc-fetch-seen-addresses-chunked rpc cookie (list hash))
+        (cli-error () (values nil nil)))
+    (when supported
+      (return-from rpc-is-addr-used (and (member hash seen :test #'equalp) t))))
+  (let ((hx (hex-string hash)))
+    (multiple-value-bind (r err) (call-rpc rpc "utxos" (apothecary.rpc::obj "addr_hashes" (list :arr hx)) cookie)
+      (when (and (not err) (consp r) (eq (car r) :arr) (cdr r)
+                 (handler-case (progn (mapc #'spendable-from-json (cdr r)) t) (error () nil)))
+        (return-from rpc-is-addr-used t)))
+    (multiple-value-bind (r err)
+        (call-rpc rpc "address_history"
+                  (apothecary.rpc::obj "addr_hashes" (list :arr hx) "include_mempool" t "limit" 1) cookie)
+      (and (not err) (consp r) (eq (car r) :arr) (cdr r) t))))
+
+(defun copy-table (h)
+  (let ((new (make-hash-table :test (hash-table-test h))))
+    (maphash (lambda (k v) (setf (gethash k new) v)) h)
+    new))
+
+(defun check-fee-rate (o)
+  (let ((r (if (opt o "fee-rate") (parse-uint (opt o "fee-rate") "--fee-rate <FEE_RATE>") 1)))
+    r))
+
+(defun cmd-send (args)
+  (let* ((o (parse-args args (append +client-flags+
+                                     '(("wallet" :value) ("passphrase" :value) ("to" :multi) ("amount" :value)
+                                       ("send-max" :flag) ("fit-max" :flag) ("fast-fluff" :flag)
+                                       ("fee-rate" :value) ("fee" :value) ("coin" :multi)))))
+         (_ (unless (opts o "to")
+              (usage-fail "the following required arguments were not provided:~%  --to <TO>")))
+         (fee-rate (check-fee-rate o))
+         (network (parse-network (opt o "network")))
+         (rpc (resolve-client-rpc-addr (opt o "rpc") network))
+         (path (or (opt o "wallet") "./wallet.json"))
+         (to (opts o "to")) (amount (opt o "amount"))
+         (send-max (opt o "send-max")) (fit-max (opt o "fit-max")))
+    (declare (ignore _))
+    (with-lock (path)
+      (when (< fee-rate w:+min-relay-fee-per-byte+)
+        (fail "--fee-rate must be >= ~d grain/byte" w:+min-relay-fee-per-byte+))
+      (let* ((fee-override (and (opt o "fee") (parse-scruples (opt o "fee"))))
+             (explicit (let ((seen '()))
+                         (dolist (raw (opts o "coin") (nreverse seen))
+                           (let ((k (parse-outpoint-arg raw))) (pushnew k seen)))))
+             (cookie (resolve-rpc-auth (opt o "cookie") (or (opt o "data-dir") "./data")))
+             (detected (or network (rpc-detect-network rpc cookie)))
+             (batch (or (> (length to) 1) (some (lambda (s) (find #\= s)) to))))
+        (if batch
+            (when (or amount send-max fit-max)
+              (fail "multi-recipient `--to <addr>=<XSL>` cannot be combined with --amount, --send-max, or --fit-max"))
+            (progn
+              (when (and send-max amount) (fail "cannot combine --send-max with --amount"))
+              (when (and fit-max (not send-max)) (fail "--fit-max requires --send-max"))))
+        (multiple-value-bind (wallet encrypted pass) (load-existing-wallet path (opt o "passphrase"))
+          (declare (ignore encrypted))
+          (let* ((list (rpc-fetch-utxos-chunked rpc cookie (wallet-hash-hexes wallet)))
+                 (explicit-pool nil)
+                 (used-p (lambda (h) (rpc-is-addr-used rpc cookie h))))
+            (w:reconcile-with-utxos wallet (live-utxo-table list))
+            (let ((mature
+                    (if explicit
+                        (let ((by-op (make-hash-table)) (picked '()))
+                          (dolist (s list) (setf (gethash (first s) by-op) s))
+                          (dolist (k explicit)
+                            (let ((item (gethash k by-op)))
+                              (unless item (fail "selected coin ~a not found among wallet UTXOs" (w::op-string k)))
+                              (remhash k by-op)
+                              (unless (third item)
+                                (fail "selected coin ~a is an immature coinbase UTXO and cannot be spent yet" (w::op-string k)))
+                              (push (cons k (second item)) picked)))
+                          (setf explicit-pool (nreverse picked)))
+                        (loop for (k u m) in list when m collect (cons k u)))))
+              (multiple-value-bind (tx preview summary remaining)
+                  (with-wallet-errors
+                    (if batch
+                        (let ((recipients
+                                (loop for spec in to
+                                      collect (let ((eqp (position #\= spec)))
+                                                (unless eqp
+                                                  (fail "invalid batch recipient ~a: expected <address>=<XSL>"
+                                                        (apothecary.rpc::rust-debug-str spec)))
+                                                (let ((addr (subseq spec 0 eqp)))
+                                                  (multiple-value-bind (v h)
+                                                      (parse-recipient-checked (apothecary.rpc::rust-trim addr) detected)
+                                                    (let ((amt (parse-scruples (apothecary.rpc::rust-trim (subseq spec (1+ eqp))))))
+                                                      (when (zerop amt) (fail "recipient amount for ~a must be > 0" addr))
+                                                      (list v h amt))))))))
+                          (multiple-value-bind (tx pv)
+                              (w:build-and-sign-multi-recipient-tx wallet mature explicit-pool recipients fee-rate fee-override used-p)
+                            (values tx pv (format nil "batch (~d recipients)" (length recipients)) 0)))
+                        (multiple-value-bind (rv rh) (parse-recipient-checked (first to) detected)
+                          (let ((amt (unless send-max
+                                       (let ((p (parse-scruples (or amount (fail "specify --amount <XSL> or --send-max")))))
+                                         (when (zerop p) (fail "amount must be greater than zero"))
+                                         p))))
+                            (multiple-value-bind (selected rem)
+                                (cond (explicit-pool (values explicit-pool 0))
+                                      ((and send-max fit-max)
+                                       (multiple-value-bind (picked pv rem)
+                                           (w:select-max-fitting-coins wallet mature rv rh fee-rate fee-override)
+                                         (declare (ignore pv))
+                                         (values picked rem)))
+                                      (t (handler-case (values (w:select-coins-for-fee-rate wallet mature rv rh amt fee-rate fee-override) 0)
+                                           (w:wallet-error (e)
+                                             (if (and send-max (search "MAX_TX" (w:wallet-error-text e)))
+                                                 (fail "~a (tip: re-run with `--send-max --fit-max` to sweep the maximum batch of UTXOs that fits in one transaction)"
+                                                       (w:wallet-error-text e))
+                                                 (error e))))))
+                              (multiple-value-bind (tx pv)
+                                  (w:build-and-sign-tx-coin-control wallet selected rv rh amt fee-rate fee-override used-p)
+                                (values tx pv (w:format-address rv rh) rem)))))))
+                (when (plusp (w:preview-change-absorbed-as-fee preview))
+                  (warn* "[warn] sub-dust change (~d grains / ~a~a ~a) was absorbed into the miner fee (total fee = ~d grains)"
+                         (w:preview-change-absorbed-as-fee preview) +symbol+
+                         (format-scruples (w:preview-change-absorbed-as-fee preview)) +ticker+ (w:preview-fee preview)))
+                (let ((prev-pending (copy-table (w:wallet-pending-spent wallet)))
+                      (prev-raw (copy-table (w:wallet-pending-tx-raw wallet)))
+                      (prev-history (copy-list (w:wallet-tx-history wallet))))
+                  (w:record-pending-tx-with-label wallet tx summary (w:preview-send-amount preview) (w:preview-fee preview))
+                  (handler-case (w:save-with-passphrase wallet path pass)
+                    (w:wallet-error (e)
+                      (fail "failed to persist pending spend to wallet before broadcast: ~a" (w:wallet-error-text e))))
+                  (let ((raw (to-bytes tx)))
+                    (multiple-value-bind (res err)
+                        (call-rpc rpc "submit_tx" (apothecary.rpc::obj "tx_hex" (hex-string raw)
+                                                                       "fast_fluff" (if (opt o "fast-fluff") :true :false))
+                                  cookie)
+                      (when err
+                        (setf (w:wallet-pending-spent wallet) prev-pending
+                              (w:wallet-pending-tx-raw wallet) prev-raw
+                              (w:wallet-tx-history wallet) prev-history)
+                        (ignore-errors (w:save-with-passphrase wallet path pass))
+                        (fail "~a" err))
+                      (format t "Broadcasted SQIsign transaction (~d bytes, ~d in / ~d out, amount ~a~a ~a, fee ~a~a ~a / ~d grains, ~a gr/B):~%"
+                              (length raw) (w:preview-input-count preview) (w:preview-output-count preview)
+                              +symbol+ (format-scruples (w:preview-send-amount preview)) +ticker+
+                              +symbol+ (format-scruples (w:preview-fee preview)) +ticker+ (w:preview-fee preview)
+                              (preview-rate-string preview))
+                      (when (plusp remaining)
+                        (format t "  note: ~d additional UTXO(s) remain in wallet; run `--send-max --fit-max` again after confirmation to sweep the rest.~%"
+                                remaining))
+                      (print-pretty res))))))))))))
+
+(defun cmd-bump-fee (args)
+  (let* ((o (parse-args args (append +client-flags+
+                                     '(("wallet" :value) ("passphrase" :value) ("txid" :value) ("fee-rate" :value)))))
+         (_ (let ((missing (remove-if (lambda (n) (opt o n)) '("txid" "fee-rate"))))
+              (when missing
+                (usage-fail "the following required arguments were not provided:~{~%  ~a~}"
+                            (mapcar (lambda (n) (if (string= n "txid") "--txid <TXID>" "--fee-rate <FEE_RATE>")) missing)))))
+         (fee-rate (parse-uint (opt o "fee-rate") "--fee-rate <FEE_RATE>"))
+         (network (parse-network (opt o "network")))
+         (rpc (resolve-client-rpc-addr (opt o "rpc") network))
+         (path (or (opt o "wallet") "./wallet.json")))
+    (declare (ignore _))
+    (with-lock (path)
+      (when (< fee-rate w:+min-relay-fee-per-byte+)
+        (fail "--fee-rate must be >= ~d grain/byte" w:+min-relay-fee-per-byte+))
+      (let* ((txid (string-downcase (apothecary.rpc::rust-trim (opt o "txid"))))
+             (old-txid (multiple-value-bind (raw err) (apothecary.rpc::hex-decode txid)
+                         (when err (fail "invalid --txid hex: ~a" err))
+                         (unless (= (length raw) 32) (fail "--txid must be 32 bytes (64 hex chars)"))
+                         raw))
+             (cookie (resolve-rpc-auth (opt o "cookie") (or (opt o "data-dir") "./data"))))
+        (multiple-value-bind (wallet encrypted pass) (load-existing-wallet path (opt o "passphrase"))
+          (declare (ignore encrypted))
+          (let* ((old-hex (or (gethash txid (w:wallet-pending-tx-raw wallet))
+                              (let* ((info (call-rpc! rpc "get_tx" (apothecary.rpc::obj "txid" txid) cookie))
+                                     (status (let ((s (jfield info "status"))) (if (stringp s) s ""))))
+                                (unless (string= status "mempool")
+                                  (fail "transaction ~a is already ~a; only unconfirmed mempool transactions can be fee-bumped"
+                                        txid status))
+                                (let ((r (jfield info "raw_hex")))
+                                  (unless (stringp r) (fail "node get_tx response missing raw_hex"))
+                                  r))))
+                 (old-raw (multiple-value-bind (raw err) (apothecary.rpc::hex-decode old-hex)
+                            (when err (fail "corrupt raw tx hex for ~a: ~a" txid err))
+                            raw))
+                 (old-tx (handler-case (transaction-from-bytes old-raw)
+                           (error (e) (fail "failed to decode original tx ~a: ~a" txid e)))))
+            (unless (equalp (txid old-tx) old-txid) (fail "decoded transaction txid does not match --txid"))
+            (let* ((list (rpc-fetch-utxos-chunked rpc cookie (wallet-hash-hexes wallet)))
+                   (mature (loop for (k u m) in list when m collect (cons k u))))
+              (multiple-value-bind (bump preview)
+                  (with-wallet-errors
+                    (w:build-fee-bump-tx wallet old-tx mature fee-rate (lambda (h) (rpc-is-addr-used rpc cookie h))))
+                (let* ((label (let ((e (find txid (w:wallet-tx-history wallet) :key #'w:entry-txid-hex :test #'string=)))
+                                (if e (w:entry-recipient-address e) "rbf-bump")))
+                       (prev-pending (copy-table (w:wallet-pending-spent wallet)))
+                       (prev-raw (copy-table (w:wallet-pending-tx-raw wallet)))
+                       (prev-statuses (copy-table (w:wallet-tx-statuses wallet)))
+                       (prev-history (copy-list (w:wallet-tx-history wallet))))
+                  (w:record-rbf-bump wallet old-txid (tx-bump-tx bump) label (w:preview-send-amount preview) (w:preview-fee preview))
+                  (handler-case (w:save-with-passphrase wallet path pass)
+                    (w:wallet-error (e)
+                      (fail "failed to persist RBF fee bump to wallet before broadcast: ~a" (w:wallet-error-text e))))
+                  (multiple-value-bind (res err)
+                      (call-rpc rpc "bump_tx" (apothecary.rpc::obj "bump_hex" (hex-string (tx-bump-to-bytes bump))) cookie)
+                    (when err
+                      (setf (w:wallet-pending-spent wallet) prev-pending
+                            (w:wallet-pending-tx-raw wallet) prev-raw
+                            (w:wallet-tx-statuses wallet) prev-statuses
+                            (w:wallet-tx-history wallet) prev-history)
+                      (ignore-errors (w:save-with-passphrase wallet path pass))
+                      (fail "~a" err))
+                    (format t "Broadcasted Ownership-Proven FSS-RBF fee bump (~a, ~d bytes, fee ~a~a ~a / ~d grains, ~a gr/B~a):~%"
+                            (if (tx-bump-shrink-proofs bump) "ownership-proven change shrink" "extra-input (0 shrink proofs)")
+                            (length (to-bytes (tx-bump-tx bump)))
+                            +symbol+ (format-scruples (w:preview-fee preview)) +ticker+ (w:preview-fee preview)
+                            (preview-rate-string preview)
+                            (if (plusp (w:preview-change-absorbed-as-fee preview))
+                                (format nil ", includes ~d grains sub-dust absorbed" (w:preview-change-absorbed-as-fee preview))
+                                ""))
+                    (print-pretty res)))))))))))
+
+;;; --- mine (wallet payout mode) --------------------------------------------------------
+
+(defun cmd-mine (args)
+  (let* ((o (parse-args args +mine-flags+))
+         (network (parse-network (opt o "network")))
+         (blocks (let ((b (opt o "blocks"))) (and b (parse-uint b "--blocks <BLOCKS>"))))
+         (threads (let ((x (opt o "threads"))) (if x (parse-uint x "--threads <THREADS>") 1)))
+         (full-mem (and (opt o "full-mem") t))
+         (to (opt o "to")))
+    (when (and (opt o "pool") blocks)
+      (usage-fail "the argument '--blocks <BLOCKS>' cannot be used with '--pool <POOL>'"))
+    (when (opt o "pool")
+      (fail "--pool mining is not supported by the CL node yet (needs the scruple-pool-v1 WebSocket client)"))
+    (let ((rpc (resolve-client-rpc-addr (opt o "rpc") network))
+          (thread-count (max 1 threads))
+          (path nil) (lock nil) (wallet nil) (pass nil) (token nil) (cookie-path nil) (address to))
+      (unwind-protect
+           (progn
+             (if to
+                 (progn
+                   (multiple-value-setq (token cookie-path) (resolve-rpc-auth (opt o "cookie") (or (opt o "data-dir") "./data")))
+                   (parse-recipient-checked to (or network (rpc-detect-network rpc token))))
+                 (progn
+                   (setf path (or (opt o "wallet") "./wallet.json")
+                         ;; the lock comes before the cookie, so contention reports cleanly
+                         lock (acquire-lock path))
+                   (multiple-value-setq (token cookie-path) (resolve-rpc-auth (opt o "cookie") (or (opt o "data-dir") "./data")))
+                   (if (not (path-exists-p path))
+                       (let ((save-pass (new-wallet-passphrase (opt o "passphrase") nil)))
+                         (multiple-value-bind (wl mnemonic) (with-wallet-errors (w:create-new))
+                           (setf wallet wl pass save-pass
+                                 address (resolve-unused-mining-address-rpc wallet rpc token))
+                           (save-wallet! wallet path pass)
+                           (unless pass
+                             (warn* "[warn] auto-created UNENCRYPTED mining wallet at ~a (mode 0600); for encrypted storage create one first with `scruple wallet new --wallet ~a --encrypt` or set $~a"
+                                    path path +passphrase-env+))
+                           (format t "Created new HD mining wallet in ~a:~%" path)
+                           (print-mnemonic-backup mnemonic)
+                           (format t "Mining to fresh receive address: ~a~%" address)))
+                       (multiple-value-bind (wl enc save-pass) (load-existing-wallet path (opt o "passphrase"))
+                         (declare (ignore enc))
+                         (setf wallet wl pass save-pass)
+                         (multiple-value-bind (addr derived) (resolve-unused-mining-address-rpc wallet rpc token)
+                           (setf address addr)
+                           (when derived (save-wallet! wallet path pass)))
+                         (format t "Mining to fresh receive address (rotates per block): ~a~%" address)))
+                   (finish-output)))
+             (if (opt o "continuous")
+                 (progn
+                   ;; hashing runs without the wallet lock; rotation re-takes it briefly
+                   (when lock (w:release-wallet-lock lock) (setf lock nil))
+                   (install-stop-handlers)
+                   (multiple-value-bind (found hashes stale)
+                       (run-continuous-miner
+                        :rpc rpc :cookie token :cookie-path cookie-path
+                        :reward-address address :threads thread-count :full-mem full-mem
+                        :max-blocks blocks
+                        :on-block-found
+                        (and wallet
+                             (lambda (height used-addr)
+                               (let ((rl (acquire-wallet-lock-with-retry path 5)))
+                                 (unwind-protect
+                                      (progn
+                                        (let ((fresh (ignore-errors (w:load-wallet path pass))))
+                                          (when fresh (setf wallet fresh)))
+                                        (let* ((latest (or (and cookie-path
+                                                                (multiple-value-bind (tok err)
+                                                                    (apothecary.rpc::read-rpc-cookie-file cookie-path)
+                                                                  (and (not err) tok)))
+                                                           token))
+                                               (next (rotate-mining-address-after-block-rpc wallet used-addr height rpc latest)))
+                                          (save-wallet! wallet path pass)
+                                          next))
+                                   (w:release-wallet-lock rl))))))
+                     (print-pretty (apothecary.rpc::obj "blocks_found" found "total_hashes" hashes
+                                                        "stale_restarts" stale))))
+                 (let ((target-blocks (or blocks 1)))
+                   (warn* "[mine] requesting synchronous RPC mine (blocks=~d, threads=~d); tip: on mainnet/testnet prefer `scruple mine --continuous` for live H/s, 2s stale-tip cancellation, and Ctrl-C shutdown"
+                          target-blocks thread-count)
+                   (if wallet
+                       (let ((all '()))
+                         (dotimes (i target-blocks)
+                           (let* ((res (call-rpc! rpc "mine" (apothecary.rpc::obj "address" address "blocks" 1
+                                                                                  "threads" thread-count
+                                                                                  "full_mem" (apothecary.rpc::jbool full-mem))
+                                                  token :timeout nil))
+                                  (accepted 0)
+                                  (mined (jfield res "mined")))
+                             (when (and (consp mined) (eq (car mined) :arr))
+                               (dolist (entry (cdr mined))
+                                 (let ((h (jfield entry "height")))
+                                   (when (and (integerp h) (<= 0 h w::+u64-max+)) (setf accepted h)))
+                                 (push entry all)))
+                             (setf address (rotate-mining-address-after-block-rpc wallet address accepted rpc token))
+                             (save-wallet! wallet path pass)))
+                         (print-pretty (apothecary.rpc::obj "mined" (cons :arr (nreverse all)))))
+                       (print-pretty
+                        (call-rpc! rpc "mine" (apothecary.rpc::obj "address" to "blocks" target-blocks
+                                                                   "threads" thread-count
+                                                                   "full_mem" (apothecary.rpc::jbool full-mem))
+                                   token :timeout nil))))))
+        (when lock (w:release-wallet-lock lock))))))
+
+;;; mining payout addresses (main.rs resolve_unused_mining_address & co.)
+
+(defun acquire-wallet-lock-with-retry (path max-wait)
+  (let ((start (get-internal-real-time)))
+    (loop
+      (handler-case (return (w:acquire-wallet-lock path))
+        (w:wallet-error (e)
+          (if (and (eq (w:wallet-error-kind e) :locked)
+                   (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) max-wait))
+              (sleep 0.05)
+              (fail "~a" (w:wallet-error-text e))))))))
+
+(defun resolve-unused-mining-address (wallet used-p)
+  "(values address derived-p): the first unused receive key above the highest used HD index,
+else a newly derived one."
+  (let ((receive '()) (highest nil) (statuses '()))
+    (dolist (k (w:wallet-keys wallet))
+      (unless (w:key-change-p k)
+        (let ((h (ignore-errors (w:key-addr-hash k))))
+          (when h (push (list (w:key-index k) h (w:key-address k)) receive)))))
+    (setf receive (stable-sort (nreverse receive) #'<
+                               :key (lambda (r) (if (first r) (first r) (1+ +u32-max+)))))
+    (loop for (idx h addr) in receive
+          for used = (funcall used-p h)
+          do (when (and used idx) (setf highest (if highest (max highest idx) idx)))
+             (push (list idx addr used) statuses))
+    (loop for (idx addr used) in (nreverse statuses)
+          unless (or used (and idx highest (<= idx highest)))
+            do (return-from resolve-unused-mining-address (values addr nil)))
+    (values (w:key-address (with-wallet-errors (w:try-next-unused-receive-address wallet used-p))) t)))
+
+(defun rotate-mining-address-after-block (wallet mined-addr height used-p)
+  (when (plusp height)
+    (let ((label (format nil "Mined block #~d" height)))
+      (unless (w:get-label wallet mined-addr) (w:set-label wallet mined-addr label))
+      (let ((op (format nil "~d:0:0" height)))
+        (unless (w:get-label wallet op) (w:set-label wallet op label)))))
+  (let ((mined-hash (multiple-value-bind (v h) (parse-address-any mined-addr) (and v h))))
+    (values (resolve-unused-mining-address
+             wallet (lambda (h) (or (and mined-hash (equalp mined-hash h)) (funcall used-p h)))))))
+
+(defun prefetched-used-p (wallet rpc cookie)
+  "seen_addresses for every receive key in one chunked pass, per-address RPC for the rest."
+  (let* ((existing (loop for k in (w:wallet-keys wallet)
+                         unless (w:key-change-p k)
+                           append (let ((h (ignore-errors (w:key-addr-hash k)))) (and h (list h)))))
+         (set (let ((tb (make-hash-table :test #'equalp))) (dolist (h existing tb) (setf (gethash h tb) t))))
+         (seen (multiple-value-bind (list supported)
+                   (handler-case (rpc-fetch-seen-addresses-chunked rpc cookie existing)
+                     (cli-error () (values nil nil)))
+                 (and supported
+                      (let ((tb (make-hash-table :test #'equalp))) (dolist (h list tb) (setf (gethash h tb) t)))))))
+    (lambda (h)
+      (if (and seen (gethash h set))
+          (and (gethash h seen) t)
+          (rpc-is-addr-used rpc cookie h)))))
+
+(defun resolve-unused-mining-address-rpc (wallet rpc cookie)
+  (resolve-unused-mining-address wallet (prefetched-used-p wallet rpc cookie)))
+
+(defun rotate-mining-address-after-block-rpc (wallet mined-addr height rpc cookie)
+  (rotate-mining-address-after-block wallet mined-addr height (prefetched-used-p wallet rpc cookie)))
+
 ;;; --- node -----------------------------------------------------------------------------
 
 (defparameter +node-flags+
@@ -1015,6 +1439,8 @@ Options:
           ((string= cmd "mine") (cmd-mine rest))
           ((string= cmd "wallet") (cmd-wallet rest))
           ((string= cmd "balance") (cmd-balance rest))
+          ((string= cmd "send") (cmd-send rest))
+          ((string= cmd "bump-fee") (cmd-bump-fee rest))
           ((assoc cmd +unsupported+ :test #'string=)
            (fail "~a are not supported by the CL node yet (MultisigVault / PartialTx are not ported)"
                  (cdr (assoc cmd +unsupported+ :test #'string=))))
