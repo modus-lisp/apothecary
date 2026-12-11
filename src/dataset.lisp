@@ -56,7 +56,38 @@
   "Compute Dataset item number ITEM into OUT[OFF..OFF+8)."
   (funcall (the function (cache-item-fn cache)) (cache-memory cache) item out off))
 
-;;; --- the full 2 GiB Dataset (SBCL: mmap + raw stores; modus runs light mode) ---
+;;; --- the full 2 GiB Dataset (SBCL: mmap + raw stores; modus: one packed u64 vector) ---
+
+#+modus
+(progn
+
+(defstruct (dataset (:constructor %make-dataset))
+  (words (words 0) :type words))
+
+(defun make-dataset (cache &key (threads 1))
+  "Allocate and fill the full Dataset for CACHE using THREADS threads: one packed
+(UNSIGNED-BYTE 64) vector of 8 words per item (needs --dynamic-space-size >= ~6 GB)."
+  (let* ((w (words (* 8 +dataset-items+)))
+         (per (ceiling +dataset-items+ threads)))
+    (flet ((fill-range (start end)
+             (loop for item from start below end
+                   do (dataset-item cache item w (* 8 item)))))
+      (if (= threads 1)
+          (fill-range 0 +dataset-items+)
+          (let ((workers (loop for k below threads
+                               for start = (* k per)
+                               for end = (min +dataset-items+ (+ start per))
+                               when (< start end)
+                                 collect (let ((s start) (e end))
+                                           (sb-thread:make-thread (lambda () (fill-range s e))
+                                                                  :name "apothecary dataset")))))
+            (mapc #'sb-thread:join-thread workers))))
+    (%make-dataset :words w)))
+
+(defun dataset-free (dataset)
+  (setf (dataset-words dataset) (words 0)))
+)
+
 
 #+sbcl
 (progn

@@ -194,11 +194,12 @@
          (em0 (vm-emask0 vm)) (em1 (vm-emask1 vm))
          (dataset (vm-dataset vm))
          #+sbcl (dataset-sap (if dataset (dataset-sap dataset) (sb-sys:int-sap 0)))
+         #+modus (dataset-words (if dataset (dataset-words dataset) (words 0)))
          (cache (vm-cache vm)) (item (vm-item vm))
          (offset (vm-dataset-offset vm))
          (ma (vm-ma vm)) (mx (vm-mx vm))
          (sp-addr0 mx) (sp-addr1 ma))
-    (declare (type words sp r imms item) (type f64s fl)
+    (declare (type words sp r imms item #+modus dataset-words) (type f64s fl)
              (type fixnums ops dsts srcs masks auxs rr)
              (type fixnum rr0 rr1 rr2 rr3 offset)
              (type u64 em0 em1 ma mx sp-addr0 sp-addr1))
@@ -292,7 +293,11 @@
               #+sbcl
               (dotimes (i 8)
                 (setf (aref r i) (logxor (aref r i) (sb-sys:sap-ref-64 dataset-sap (+ addr (* 8 i))))))
-              #-sbcl (error "full Dataset mode needs SBCL")
+              #+modus
+              (let ((base (ash addr -3)))
+                (declare (type fixnum base))
+                (dotimes (i 8)
+                  (setf (aref r i) (logxor (aref r i) (aref dataset-words (+ base i))))))
               (progn
                 (dataset-item cache (ash addr -6) item 0)
                 (dotimes (i 8)
