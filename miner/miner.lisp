@@ -11,7 +11,8 @@
   (:import-from #:apothecary.randomx
                 #:octets #:words #:u64 #:store64 #:load64 #:to-octets
                 #:make-jit-vm #:jit-vm-free #:jit-hash-octets #:make-cache #:make-dataset #:dataset-free)
-  (:export #:mine #:verify-chain #:*rpc-port* #:*data-dir*))
+  (:export #:mine #:verify-chain #:*rpc-port* #:*data-dir*
+           #:numa-nodes #:numa-node-cpus #:allowed-cpus #:set-cpu-affinity))
 
 (in-package #:apothecary.miner)
 
@@ -138,6 +139,78 @@ unless SEED is given, which is right while all HEIGHTS share an epoch."
                          (hash (apothecary.randomx::vm-hash vm header)))
                     (list h (meets-target-p hash (target-words (bits->target bits))) (hex hash))))))
 
+;;; --- NUMA placement -----------------------------------------------------------
+;;; One miner process per NUMA node: its Dataset, scratchpads and threads all on
+;;; that node.  The process is bound to the node's CPUs before anything is
+;;; allocated, so the Dataset fill threads (which inherit the binding) first-touch
+;;; its pages there; each worker then pins itself to one CPU.  CPUs come from the
+;;; process's allowed set (a container's cpuset can be any subset), ordered one per
+;;; physical core first, SMT siblings after.
+
+(defconstant +cpu-set-words+ 16)        ; cpu_set_t: 1024 bits
+
+(defun %parse-cpulist (s)
+  "\"0-3,8,10-11\" -> (0 1 2 3 8 10 11)."
+  (loop for part in (uiop:split-string (string-trim '(#\Space #\Newline) s) :separator ",")
+        unless (string= part "")
+          append (let ((dash (position #\- part)))
+                   (if dash
+                       (loop for c from (parse-integer part :end dash)
+                               to (parse-integer part :start (1+ dash))
+                             collect c)
+                       (list (parse-integer part))))))
+
+(defun %file-string (path)
+  (with-open-file (s path) (read-line s nil "")))
+
+(defun allowed-cpus ()
+  "The CPUs this thread may run on (sched_getaffinity), ascending."
+  (sb-alien:with-alien ((mask (array (sb-alien:unsigned 64) #.+cpu-set-words+)))
+    (dotimes (i +cpu-set-words+) (setf (sb-alien:deref mask i) 0))
+    (unless (zerop (sb-alien:alien-funcall
+                    (sb-alien:extern-alien "sched_getaffinity"
+                                           (function sb-alien:int sb-alien:int sb-alien:unsigned-long
+                                                     (* (array (sb-alien:unsigned 64) #.+cpu-set-words+))))
+                    0 (* 8 +cpu-set-words+) (sb-alien:addr mask)))
+      (error "sched_getaffinity failed"))
+    (loop for c below (* 64 +cpu-set-words+)
+          when (logbitp (mod c 64) (sb-alien:deref mask (floor c 64))) collect c)))
+
+(defun set-cpu-affinity (cpus)
+  "Bind the calling thread to CPUS (threads it creates inherit the binding)."
+  (sb-alien:with-alien ((mask (array (sb-alien:unsigned 64) #.+cpu-set-words+)))
+    (dotimes (i +cpu-set-words+) (setf (sb-alien:deref mask i) 0))
+    (dolist (c cpus)
+      (setf (sb-alien:deref mask (floor c 64))
+            (logior (sb-alien:deref mask (floor c 64)) (ash 1 (mod c 64)))))
+    (unless (zerop (sb-alien:alien-funcall
+                    (sb-alien:extern-alien "sched_setaffinity"
+                                           (function sb-alien:int sb-alien:int sb-alien:unsigned-long
+                                                     (* (array (sb-alien:unsigned 64) #.+cpu-set-words+))))
+                    0 (* 8 +cpu-set-words+) (sb-alien:addr mask)))
+      (error "sched_setaffinity to ~a failed" cpus))))
+
+(defun numa-node-cpus (node)
+  "NODE's CPUs that this process may use: one per physical core first (ascending),
+then their SMT siblings."
+  (let* ((allowed (allowed-cpus))
+         (cpus (remove-if-not (lambda (c) (member c allowed))
+                              (%parse-cpulist (%file-string
+                                               (format nil "/sys/devices/system/node/node~d/cpulist" node)))))
+         (seen (make-hash-table :test 'equal)))
+    (flet ((core (c) (let ((d (format nil "/sys/devices/system/cpu/cpu~d/topology/" c)))
+                       (cons (%file-string (concatenate 'string d "physical_package_id"))
+                             (%file-string (concatenate 'string d "core_id"))))))
+      (let ((ranked (loop for c in cpus
+                          collect (let ((k (core c)))
+                                    (prog1 (cons (gethash k seen 0) c) (incf (gethash k seen 0)))))))
+        (mapcar #'cdr (stable-sort ranked #'< :key #'car))))))
+
+(defun numa-nodes ()
+  "Node numbers that have CPUs this process may use."
+  (loop for n in (%parse-cpulist (%file-string "/sys/devices/system/node/online"))
+        when (numa-node-cpus n) collect n))
+
 ;;; --- the miner ---------------------------------------------------------------
 
 (defun log* (fmt &rest args)
@@ -147,10 +220,19 @@ unless SEED is given, which is right while all HEIGHTS share an epoch."
 
 (defparameter *scruple-bin* "/home/claude/scruple-mining/bin/scruple")
 
-(defun next-payout-address (wallet)
+(defun next-payout-address (wallet &key (attempts 8))
   "Derive WALLET's next receive address with `scruple wallet new`, the same
 rotation the Rust miner does after each block.  Reads SCRUPLE_PASSPHRASE from
-the environment (inherited by the child process)."
+the environment (inherited by the child process).  The wallet's lock is
+exclusive and non-blocking, so with one miner process per NUMA node two
+derivations can collide: retry a few times, backing off."
+  (loop for k from 1
+        do (handler-case (return (%next-payout-address wallet))
+             (error (e)
+               (when (>= k attempts) (error e))
+               (sleep (+ 1 (random 2.0) k))))))
+
+(defun %next-payout-address (wallet)
   (let* ((out (with-output-to-string (s)
                 (let ((p (sb-ext:run-program *scruple-bin*
                                              (list "wallet" "new" "--wallet" wallet)
@@ -165,11 +247,26 @@ the environment (inherited by the child process)."
     (unless (= (length addr) 69) (error "unexpected address ~s" addr))
     addr))
 
-(defun mine (&key address wallet (threads 64) (poll-seconds 2) (refresh-seconds 30) (stats-seconds 30))
+(defun mine (&key address wallet (threads 64) numa-node cpus (nonce-lane (or numa-node 0))
+                  (poll-seconds 2) (refresh-seconds 30) (stats-seconds 30))
   "Mine Scruple with THREADS native RandomX workers until interrupted.  Pays
 ADDRESS for the first block; if WALLET (a wallet file path) is given, pays a
-fresh derived address after each accepted block."
+fresh derived address after each accepted block.
+
+NUMA-NODE (or an explicit CPUS list) places the miner: the process is bound to
+those CPUs before the Dataset is built, and worker K is pinned to the K-th CPU
+(wrapping when THREADS exceeds them).  Run one process per node.  NONCE-LANE
+(0-255, default the node) keeps processes on disjoint nonces: thread K of lane L
+starts at the template nonce + (256L + K) * 2^48."
   (assert address () "need a payout address")
+  (assert (<= 1 threads 256) () "THREADS must be 1-256")
+  (assert (<= 0 nonce-lane 255) () "NONCE-LANE must be 0-255")
+  (let ((cpus (or cpus (and numa-node (numa-node-cpus numa-node)))))
+    (when (and numa-node (null cpus)) (error "no usable CPUs on NUMA node ~d" numa-node))
+    (when cpus (set-cpu-affinity cpus))
+    (%mine address wallet threads cpus nonce-lane poll-seconds refresh-seconds stats-seconds)))
+
+(defun %mine (address wallet threads cpus nonce-lane poll-seconds refresh-seconds stats-seconds)
   (let* ((job (fetch-job address 0))
          (seed nil) (cache nil) (dataset nil)
          (lock (sb-thread:make-mutex :name "apothecary solutions"))
@@ -186,6 +283,8 @@ fresh derived address after each accepted block."
                              (let ((k k))
                                (sb-thread:make-thread
                                 (lambda ()
+                                  ;; pin before MAKE-JIT-VM: its scratchpad is first-touched here
+                                  (when cpus (set-cpu-affinity (list (nth (mod k (length cpus)) cpus))))
                                   (let ((vm (make-jit-vm c ds))
                                         (input (octets +header-bytes+))
                                         (my-job nil)
@@ -196,10 +295,10 @@ fresh derived address after each accepted block."
                                                (unless (eq j my-job)
                                                  (setf my-job j)
                                                  (replace input (job-header j))
-                                                 ;; disjoint nonce ranges per thread
+                                                 ;; disjoint nonce ranges per thread and lane
                                                  (setf nonce (ldb (byte 64 0)
                                                                   (+ (load64 input +nonce-offset+)
-                                                                     (ash k 48))))))
+                                                                     (ash (+ (* 256 nonce-lane) k) 48))))))
                                              (store64 input +nonce-offset+ nonce)
                                              (let ((h (jit-hash-octets vm input +header-bytes+)))
                                                (when (meets-target-p h (job-target my-job))
@@ -225,7 +324,8 @@ fresh derived address after each accepted block."
                    (log* "dataset ready in ~,1fs" (/ (- (get-internal-real-time) t0)
                                                      internal-time-units-per-second)))
                  (start-workers))))
-      (log* "apothecary miner: ~d threads, payout ~a" threads address)
+      (log* "apothecary miner: ~d threads~@[ pinned to CPUs ~a~], nonce lane ~d, payout ~a"
+            threads cpus nonce-lane address)
       (ensure-seed (job-seed job))
       (let ((last-refresh (get-universal-time))
             (last-stats (get-internal-real-time))
