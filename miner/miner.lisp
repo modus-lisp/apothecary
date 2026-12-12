@@ -247,7 +247,7 @@ derivations can collide: retry a few times, backing off."
     (unless (= (length addr) 69) (error "unexpected address ~s" addr))
     addr))
 
-(defun mine (&key address wallet (threads 64) numa-node cpus (nonce-lane (or numa-node 0))
+(defun mine (&key address wallet (threads 64) numa-node cpus (pin t) (nonce-lane (or numa-node 0))
                   (poll-seconds 2) (refresh-seconds 30) (stats-seconds 30))
   "Mine Scruple with THREADS native RandomX workers until interrupted.  Pays
 ADDRESS for the first block; if WALLET (a wallet file path) is given, pays a
@@ -255,7 +255,8 @@ fresh derived address after each accepted block.
 
 NUMA-NODE (or an explicit CPUS list) places the miner: the process is bound to
 those CPUs before the Dataset is built, and worker K is pinned to the K-th CPU
-(wrapping when THREADS exceeds them).  Run one process per node.  NONCE-LANE
+(wrapping when THREADS exceeds them), or with PIN nil left to the scheduler
+within that set.  Run one process per node.  NONCE-LANE
 (0-255, default the node) keeps processes on disjoint nonces: thread K of lane L
 starts at the template nonce + (256L + K) * 2^48."
   (assert address () "need a payout address")
@@ -264,9 +265,9 @@ starts at the template nonce + (256L + K) * 2^48."
   (let ((cpus (or cpus (and numa-node (numa-node-cpus numa-node)))))
     (when (and numa-node (null cpus)) (error "no usable CPUs on NUMA node ~d" numa-node))
     (when cpus (set-cpu-affinity cpus))
-    (%mine address wallet threads cpus nonce-lane poll-seconds refresh-seconds stats-seconds)))
+    (%mine address wallet threads cpus pin nonce-lane poll-seconds refresh-seconds stats-seconds)))
 
-(defun %mine (address wallet threads cpus nonce-lane poll-seconds refresh-seconds stats-seconds)
+(defun %mine (address wallet threads cpus pin nonce-lane poll-seconds refresh-seconds stats-seconds)
   (let* ((job (fetch-job address 0))
          (seed nil) (cache nil) (dataset nil)
          (lock (sb-thread:make-mutex :name "apothecary solutions"))
@@ -284,7 +285,7 @@ starts at the template nonce + (256L + K) * 2^48."
                                (sb-thread:make-thread
                                 (lambda ()
                                   ;; pin before MAKE-JIT-VM: its scratchpad is first-touched here
-                                  (when cpus (set-cpu-affinity (list (nth (mod k (length cpus)) cpus))))
+                                  (when (and cpus pin) (set-cpu-affinity (list (nth (mod k (length cpus)) cpus))))
                                   (let ((vm (make-jit-vm c ds))
                                         (input (octets +header-bytes+))
                                         (my-job nil)
@@ -324,8 +325,8 @@ starts at the template nonce + (256L + K) * 2^48."
                    (log* "dataset ready in ~,1fs" (/ (- (get-internal-real-time) t0)
                                                      internal-time-units-per-second)))
                  (start-workers))))
-      (log* "apothecary miner: ~d threads~@[ pinned to CPUs ~a~], nonce lane ~d, payout ~a"
-            threads cpus nonce-lane address)
+      (log* "apothecary miner: ~d threads~@[ on CPUs ~a~]~:[~; (one per CPU)~], nonce lane ~d, payout ~a"
+            threads cpus (and cpus pin) nonce-lane address)
       (ensure-seed (job-seed job))
       (let ((last-refresh (get-universal-time))
             (last-stats (get-internal-real-time))
