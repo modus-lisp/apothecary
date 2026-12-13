@@ -190,9 +190,11 @@ unless SEED is given, which is right while all HEIGHTS share an epoch."
                     0 (* 8 +cpu-set-words+) (sb-alien:addr mask)))
       (error "sched_setaffinity to ~a failed" cpus))))
 
-(defun numa-node-cpus (node)
+(defun numa-node-cpus (node &key pairs-first)
   "NODE's CPUs that this process may use: one per physical core first (ascending),
-then their SMT siblings."
+then their SMT siblings.  With PAIRS-FIRST, both threads of every core that has
+both in the allowed set come first (sibling next to sibling), then the cores
+with only one."
   (let* ((allowed (allowed-cpus))
          (cpus (remove-if-not (lambda (c) (member c allowed))
                               (%parse-cpulist (%file-string
@@ -201,10 +203,20 @@ then their SMT siblings."
     (flet ((core (c) (let ((d (format nil "/sys/devices/system/cpu/cpu~d/topology/" c)))
                        (cons (%file-string (concatenate 'string d "physical_package_id"))
                              (%file-string (concatenate 'string d "core_id"))))))
-      (let ((ranked (loop for c in cpus
-                          collect (let ((k (core c)))
-                                    (prog1 (cons (gethash k seen 0) c) (incf (gethash k seen 0)))))))
-        (mapcar #'cdr (stable-sort ranked #'< :key #'car))))))
+      (if pairs-first
+          (let ((by-core (make-hash-table :test 'equal)) (order '()))
+            (dolist (c cpus)
+              (let ((k (core c)))
+                (unless (gethash k by-core) (push k order))
+                (push c (gethash k by-core))))
+            (let ((groups (mapcar (lambda (k) (sort (copy-list (gethash k by-core)) #'<))
+                                  (nreverse order))))
+              (append (loop for g in groups when (cdr g) append g)
+                      (loop for g in groups unless (cdr g) append g))))
+          (let ((ranked (loop for c in cpus
+                              collect (let ((k (core c)))
+                                        (prog1 (cons (gethash k seen 0) c) (incf (gethash k seen 0)))))))
+            (mapcar #'cdr (stable-sort ranked #'< :key #'car)))))))
 
 (defun numa-nodes ()
   "Node numbers that have CPUs this process may use."
@@ -247,7 +259,8 @@ derivations can collide: retry a few times, backing off."
     (unless (= (length addr) 69) (error "unexpected address ~s" addr))
     addr))
 
-(defun mine (&key address wallet (threads 64) numa-node cpus (pin t) (nonce-lane (or numa-node 0))
+(defun mine (&key address wallet (threads 64) numa-node cpus (pin t) pairs-first thread-stats
+                  (nonce-lane (or numa-node 0))
                   (poll-seconds 2) (refresh-seconds 30) (stats-seconds 30))
   "Mine Scruple with THREADS native RandomX workers until interrupted.  Pays
 ADDRESS for the first block; if WALLET (a wallet file path) is given, pays a
@@ -256,23 +269,30 @@ fresh derived address after each accepted block.
 NUMA-NODE (or an explicit CPUS list) places the miner: the process is bound to
 those CPUs before the Dataset is built, and worker K is pinned to the K-th CPU
 (wrapping when THREADS exceeds them), or with PIN nil left to the scheduler
-within that set.  Run one process per node.  NONCE-LANE
+within that set.  PAIRS-FIRST orders the node's CPUs so both hyperthreads of
+cores that have both come first.  THREAD-STATS adds each worker's CPU and H/s to
+the stats line.  Run one process per node.  NONCE-LANE
 (0-255, default the node) keeps processes on disjoint nonces: thread K of lane L
 starts at the template nonce + (256L + K) * 2^48."
   (assert address () "need a payout address")
   (assert (<= 1 threads 256) () "THREADS must be 1-256")
   (assert (<= 0 nonce-lane 255) () "NONCE-LANE must be 0-255")
-  (let ((cpus (or cpus (and numa-node (numa-node-cpus numa-node)))))
+  (let ((cpus (or cpus (and numa-node (numa-node-cpus numa-node :pairs-first pairs-first)))))
     (when (and numa-node (null cpus)) (error "no usable CPUs on NUMA node ~d" numa-node))
+    ;; pinned: only the CPUs the workers use, so the process stays off the rest
+    (when (and cpus pin) (setf cpus (subseq cpus 0 (min threads (length cpus)))))
     (when cpus (set-cpu-affinity cpus))
-    (%mine address wallet threads cpus pin nonce-lane poll-seconds refresh-seconds stats-seconds)))
+    (%mine address wallet threads cpus pin thread-stats nonce-lane
+           poll-seconds refresh-seconds stats-seconds)))
 
-(defun %mine (address wallet threads cpus pin nonce-lane poll-seconds refresh-seconds stats-seconds)
+(defun %mine (address wallet threads cpus pin thread-stats nonce-lane
+              poll-seconds refresh-seconds stats-seconds)
   (let* ((job (fetch-job address 0))
          (seed nil) (cache nil) (dataset nil)
          (lock (sb-thread:make-mutex :name "apothecary solutions"))
          (solutions '())
          (counts (make-array threads :element-type 'fixnum :initial-element 0))
+         (last-counts (make-array threads :element-type 'fixnum :initial-element 0))
          (generation 0)                 ; bumped to stop workers (new dataset)
          (workers '())
          (found 0) (accepted 0))
@@ -376,5 +396,13 @@ starts at the template nonce + (256L + K) * 2^48."
                            (job-height job)
                            (/ (- total last-count) (/ (- now last-stats) internal-time-units-per-second))
                            total found accepted)
+                     (when thread-stats
+                       (log* "per thread (cpu:H/s):~{ ~a~}"
+                             (loop for k below threads
+                                   collect (format nil "~@[~d:~]~,1f"
+                                                   (and cpus pin (nth (mod k (length cpus)) cpus))
+                                                   (/ (- (aref counts k) (aref last-counts k))
+                                                      (/ (- now last-stats) internal-time-units-per-second))))))
+                     (replace last-counts counts)
                      (setf last-stats now last-count total)))))
           (stop-workers))))))
