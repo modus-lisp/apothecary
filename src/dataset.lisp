@@ -158,6 +158,32 @@ hosted modus): one static packed (UNSIGNED-BYTE 64) vector of 8 words per item."
                                                      sb-alien:unsigned-long sb-alien:int))
           sap bytes +madv-hugepage+)))
 
+(defconstant +madv-collapse+ 25)
+(defconstant +huge-page-bytes+ (* 2 1024 1024))
+
+(defun %collapse-huge (sap bytes threads)
+  "madvise(MADV_COLLAPSE) the mapping in THREADS parallel 2 MiB-aligned chunks: the
+kernel copies it into huge pages now, in these threads, instead of khugepaged doing it
+over ~20 minutes (16 MiB per 10 s by default), while every hash pays for 4 KiB pages
+(~2.5x slower on EPYC).  Returns the number of chunks the kernel collapsed whole;
+failures (kernels before 6.1, no free 2 MiB blocks) leave khugepaged to finish."
+  (let* ((pages (ceiling bytes +huge-page-bytes+))
+         (per (* +huge-page-bytes+ (ceiling pages (max 1 threads))))
+         (ok 0)
+         (lock (sb-thread:make-mutex :name "apothecary collapse")))
+    (mapc #'sb-thread:join-thread
+          (loop for start from 0 below bytes by per
+                collect (let ((s start) (n (min per (- bytes start))))
+                          (sb-thread:make-thread
+                           (lambda ()
+                             (when (zerop (sb-alien:alien-funcall
+                                           (sb-alien:extern-alien "madvise" (function sb-alien:int sb-sys:system-area-pointer
+                                                                                      sb-alien:unsigned-long sb-alien:int))
+                                           (sb-sys:sap+ sap s) n +madv-collapse+))
+                               (sb-thread:with-mutex (lock) (incf ok))))
+                           :name "apothecary collapse"))))
+    ok))
+
 (defun make-dataset (cache &key (threads 1))
   "Allocate and fill the full Dataset for CACHE using THREADS threads."
   (let* ((bytes (* 64 +dataset-items+))
@@ -185,8 +211,11 @@ hosted modus): one static packed (UNSIGNED-BYTE 64) vector of 8 words per item."
                                                               :name "apothecary dataset")))))
         (mapc #'sb-thread:join-thread workers)))
     ;; advised AFTER the fill: advised first, every fault compacted synchronously
-    ;; (THP defrag=madvise) and the fill threads lived in the kernel
-    (%make-dataset :sap sap :bytes bytes :huge (%madvise-huge sap bytes))))
+    ;; (THP defrag=madvise) and the fill threads lived in the kernel.  Then collapse
+    ;; it now rather than waiting for khugepaged.
+    (let ((huge (%madvise-huge sap bytes)))
+      (%collapse-huge sap bytes threads)
+      (%make-dataset :sap sap :bytes bytes :huge huge))))
 
 (defun dataset-free (dataset)
   (sb-alien:alien-funcall
