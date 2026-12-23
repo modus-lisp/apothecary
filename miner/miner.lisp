@@ -259,8 +259,18 @@ derivations can collide: retry a few times, backing off."
     (unless (= (length addr) 69) (error "unexpected address ~s" addr))
     addr))
 
+(defun %read-active (path threads)
+  "The worker count in the file PATH, clamped to 0..THREADS; THREADS when PATH is
+NIL, missing or unreadable."
+  (or (and path
+           (ignore-errors
+            (with-open-file (s path :if-does-not-exist nil)
+              (and s (let ((n (parse-integer (or (read-line s nil) "") :junk-allowed t)))
+                       (and n (max 0 (min threads n))))))))
+      threads))
+
 (defun mine (&key address wallet (threads 64) numa-node cpus (pin t) pairs-first thread-stats
-                  (nonce-lane (or numa-node 0))
+                  (nonce-lane (or numa-node 0)) active-file
                   (poll-seconds 2) (refresh-seconds 30) (stats-seconds 30))
   "Mine Scruple with THREADS native RandomX workers until interrupted.  Pays
 ADDRESS for the first block; if WALLET (a wallet file path) is given, pays a
@@ -271,7 +281,9 @@ those CPUs before the Dataset is built, and worker K is pinned to the K-th CPU
 (wrapping when THREADS exceeds them), or with PIN nil left to the scheduler
 within that set.  PAIRS-FIRST orders the node's CPUs so both hyperthreads of
 cores that have both come first.  THREAD-STATS adds each worker's CPU and H/s to
-the stats line.  Run one process per node.  NONCE-LANE
+the stats line.  Run one process per node.  ACTIVE-FILE, if given, is read every
+poll for how many of the THREADS workers should hash (the rest sleep), so a
+governor can follow memory temperature without restarts.  NONCE-LANE
 (0-255, default the node) keeps processes on disjoint nonces: thread K of lane L
 starts at the template nonce + (256L + K) * 2^48."
   (assert address () "need a payout address")
@@ -282,10 +294,10 @@ starts at the template nonce + (256L + K) * 2^48."
     ;; pinned: only the CPUs the workers use, so the process stays off the rest
     (when (and cpus pin) (setf cpus (subseq cpus 0 (min threads (length cpus)))))
     (when cpus (set-cpu-affinity cpus))
-    (%mine address wallet threads cpus pin thread-stats nonce-lane
+    (%mine address wallet threads cpus pin thread-stats nonce-lane active-file
            poll-seconds refresh-seconds stats-seconds)))
 
-(defun %mine (address wallet threads cpus pin thread-stats nonce-lane
+(defun %mine (address wallet threads cpus pin thread-stats nonce-lane active-file
               poll-seconds refresh-seconds stats-seconds)
   (let* ((job (fetch-job address 0))
          (seed nil) (cache nil) (dataset nil)
@@ -294,6 +306,7 @@ starts at the template nonce + (256L + K) * 2^48."
          (counts (make-array threads :element-type 'fixnum :initial-element 0))
          (last-counts (make-array threads :element-type 'fixnum :initial-element 0))
          (generation 0)                 ; bumped to stop workers (new dataset)
+         (active (%read-active active-file threads)) ; workers below this index hash
          (workers '())
          (found 0) (accepted 0))
     (labels ((start-workers ()
@@ -312,21 +325,23 @@ starts at the template nonce + (256L + K) * 2^48."
                                         (nonce 0))
                                     (declare (type u64 nonce))
                                     (loop while (= gen generation)
-                                          do (let ((j job))
-                                               (unless (eq j my-job)
-                                                 (setf my-job j)
-                                                 (replace input (job-header j))
-                                                 ;; disjoint nonce ranges per thread and lane
-                                                 (setf nonce (ldb (byte 64 0)
-                                                                  (+ (load64 input +nonce-offset+)
-                                                                     (ash (+ (* 256 nonce-lane) k) 48))))))
-                                             (store64 input +nonce-offset+ nonce)
-                                             (let ((h (jit-hash-octets vm input +header-bytes+)))
-                                               (when (meets-target-p h (job-target my-job))
-                                                 (sb-thread:with-mutex (lock)
-                                                   (push (cons my-job nonce) solutions))))
-                                             (incf (aref counts k))
-                                             (setf nonce (ldb (byte 64 0) (1+ nonce))))
+                                          do (if (>= k active)
+                                                 (sleep 0.5)   ; parked by ACTIVE-FILE
+                                                 (let ((j job))
+                                                   (unless (eq j my-job)
+                                                     (setf my-job j)
+                                                     (replace input (job-header j))
+                                                     ;; disjoint nonce ranges per thread and lane
+                                                     (setf nonce (ldb (byte 64 0)
+                                                                      (+ (load64 input +nonce-offset+)
+                                                                         (ash (+ (* 256 nonce-lane) k) 48)))))
+                                                   (store64 input +nonce-offset+ nonce)
+                                                   (let ((h (jit-hash-octets vm input +header-bytes+)))
+                                                     (when (meets-target-p h (job-target my-job))
+                                                       (sb-thread:with-mutex (lock)
+                                                         (push (cons my-job nonce) solutions))))
+                                                   (incf (aref counts k))
+                                                   (setf nonce (ldb (byte 64 0) (1+ nonce))))))
                                     (jit-vm-free vm)))
                                 :name (format nil "apothecary miner ~d" k)))))))
              (stop-workers ()
@@ -347,6 +362,7 @@ starts at the template nonce + (256L + K) * 2^48."
                  (start-workers))))
       (log* "apothecary miner: ~d threads~@[ on CPUs ~a~]~:[~; (one per CPU)~], nonce lane ~d, payout ~a"
             threads cpus (and cpus pin) nonce-lane address)
+      (when (< active threads) (log* "active threads: ~d of ~d" active threads))
       (ensure-seed (job-seed job))
       (let ((last-refresh (get-universal-time))
             (last-stats (get-internal-real-time))
@@ -354,6 +370,10 @@ starts at the template nonce + (256L + K) * 2^48."
         (unwind-protect
              (loop
                (sleep poll-seconds)
+               (let ((a (%read-active active-file threads)))
+                 (unless (= a active)
+                   (log* "active threads: ~d of ~d" a threads)
+                   (setf active a)))
                ;; submit solutions: at most one per template, then refetch at once
                (let ((sols (sb-thread:with-mutex (lock) (prog1 solutions (setf solutions '()))))
                      (submitted-for nil))
@@ -392,10 +412,10 @@ starts at the template nonce + (256L + K) * 2^48."
                (let ((now (get-internal-real-time)))
                  (when (> (- now last-stats) (* stats-seconds internal-time-units-per-second))
                    (let ((total (reduce #'+ counts)))
-                     (log* "height=~d  hashrate=~,1f H/s  total=~d  found=~d accepted=~d"
+                     (log* "height=~d  hashrate=~,1f H/s  total=~d  found=~d accepted=~d~@[  active=~d~]"
                            (job-height job)
                            (/ (- total last-count) (/ (- now last-stats) internal-time-units-per-second))
-                           total found accepted)
+                           total found accepted (and active-file active))
                      (when thread-stats
                        (log* "per thread (cpu:H/s):~{ ~a~}"
                              (loop for k below threads
